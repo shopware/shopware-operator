@@ -95,6 +95,13 @@ func (r *StoreSnapshotBaseReconciler) reconcileCRStatus(
 		tracing.End(span, &err)
 	}()
 
+	// A failed storage precheck already set the final state and message.
+	if status.IsState(v1.SnapshotStateFailed) {
+		con.Status = Error
+		con.Reason = status.Message
+		return nil
+	}
+
 	snapshotJob, err := getJob(ctx, r.Client, store, snapshot)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -252,6 +259,20 @@ func (r *StoreSnapshotBaseReconciler) reconcileSnapshotResource(
 
 	// Only create/update job if not in running state
 	if !snapshot.GetStatus().IsState(v1.SnapshotStateRunning) {
+		// Size the temp volume from the storage precheck before the snapshot
+		// Job exists: a pod's volume cannot be resized once it is created.
+		if snapshot.GetStatus().TempSize == "" {
+			done, err := r.reconcilePrecheck(ctx, *store, snapshot, snapshotType)
+			if err != nil {
+				logger.Errorw(fmt.Sprintf("reconcile snapshot %s precheck", snapshotType), zap.Error(err))
+				tracing.RecordContextError(ctx, err)
+				return shortRequeue
+			}
+			if !done {
+				return shortRequeue
+			}
+		}
+
 		obj := createJob(*store, snapshot)
 		if err := r.reconcileSnapshotJob(ctx, snapshot, snapshot.GetObjectMeta(), obj); err != nil {
 			logger.Errorw(fmt.Sprintf("reconcile snapshot %s job", snapshotType), zap.Error(err))
@@ -261,6 +282,79 @@ func (r *StoreSnapshotBaseReconciler) reconcileSnapshotResource(
 	}
 
 	return shortRequeue
+}
+
+// reconcilePrecheck runs the storage precheck Job and, once it succeeded,
+// writes the temp volume size for the snapshot Job into the status. It
+// returns true when the size is known. A precheck that fails, or a size over
+// the limit, fails the snapshot.
+func (r *StoreSnapshotBaseReconciler) reconcilePrecheck(
+	ctx context.Context,
+	store v1.Store,
+	snapshot SnapshotResource,
+	subCommand string,
+) (bool, error) {
+	logger := logging.FromContext(ctx)
+	status := snapshot.GetStatus()
+	meta := metav1.ObjectMeta{
+		Name:      snapshot.GetObjectMeta().GetName(),
+		Namespace: snapshot.GetObjectMeta().GetNamespace(),
+		Labels:    snapshot.GetObjectMeta().GetLabels(),
+	}
+	spec := snapshot.GetSpec()
+
+	failed := func(message string) (bool, error) {
+		status.State = v1.SnapshotStateFailed
+		status.Message = message
+		status.CompletedAt = metav1.Now()
+		r.Recorder.Event(snapshot.GetRuntimeObject(), "Warning", "SnapshotPrecheckFailed", message)
+		return false, nil
+	}
+
+	precheck, err := job.GetSnapshotPrecheckJob(ctx, r.Client, store, meta, spec, subCommand)
+	if err != nil {
+		if !k8serrors.IsNotFound(err) {
+			return false, fmt.Errorf("get precheck job: %w", err)
+		}
+		if err := r.reconcileSnapshotJob(ctx, snapshot, snapshot.GetObjectMeta(),
+			job.SnapshotPrecheckJob(store, meta, spec, subCommand)); err != nil {
+			return false, fmt.Errorf("create precheck job: %w", err)
+		}
+		status.Message = "Running snapshot storage precheck"
+		return false, nil
+	}
+
+	state, err := job.IsJobContainerDone(ctx, r.Client, precheck, job.CONTAINER_NAME_SNAPSHOT)
+	if err != nil {
+		return false, fmt.Errorf("get precheck job state: %w", err)
+	}
+	if !state.IsDone() {
+		status.Message = "Waiting for snapshot storage precheck to finish"
+		return false, nil
+	}
+	if state.HasErrors() {
+		return failed(fmt.Sprintf(
+			"Snapshot storage precheck failed. Check logs of job %s for more details. Exit code: %d",
+			precheck.Name, state.ExitCode))
+	}
+
+	result, err := job.SnapshotPrecheckResult(ctx, r.Client, precheck)
+	if err != nil {
+		return failed(fmt.Sprintf("Snapshot storage precheck returned no usable result: %s", err))
+	}
+
+	size, err := job.SnapshotTempSizeFromPrecheck(result.RequiredBytes, job.ConfiguredSnapshotTempSize(spec))
+	if err != nil {
+		return failed(fmt.Sprintf("Snapshot storage precheck: %s", err))
+	}
+
+	logger.Infow("Snapshot storage precheck sized temp volume",
+		zap.Int64("requiredBytes", result.RequiredBytes),
+		zap.String("tempSize", size.String()),
+	)
+	status.TempSize = size.String()
+	status.Message = fmt.Sprintf("Snapshot storage precheck sized temp volume to %s", status.TempSize)
+	return true, nil
 }
 
 func (r *StoreSnapshotBaseReconciler) reconcileSnapshotJob(ctx context.Context, snap SnapshotResource, owner metav1.Object, obj *batchv1.Job) (err error) {
