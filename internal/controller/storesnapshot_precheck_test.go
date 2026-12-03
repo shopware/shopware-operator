@@ -56,8 +56,9 @@ func finishPrecheck(t *testing.T, ctx context.Context, cl client.Client, store s
 	require.NoError(t, err)
 
 	precheck.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": precheck.Name}}
-	precheck.Status.Succeeded = 1
 	require.NoError(t, cl.Update(ctx, precheck))
+	precheck.Status.Succeeded = 1
+	require.NoError(t, cl.Status().Update(ctx, precheck))
 
 	require.NoError(t, cl.Create(ctx, &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -132,4 +133,79 @@ func TestReconcilePrecheckFailsAboveLimit(t *testing.T) {
 	assert.Equal(t, shopv1.SnapshotStateFailed, snap.Status.State)
 	assert.Contains(t, snap.Status.Message, "exceeds the limit of 500Gi")
 	assert.Empty(t, snap.Status.TempSize)
+}
+
+// failPrecheckPod adds a failed precheck pod, optionally marking the Job as
+// failed the way the Job controller does once its retries are used up.
+func failPrecheckPod(t *testing.T, ctx context.Context, cl client.Client, store shopv1.Store, snap *shopv1.StoreSnapshotCreate, jobFailed bool) {
+	t.Helper()
+	precheck, err := job.GetSnapshotPrecheckJob(ctx, cl, store, snap.ObjectMeta, snap.Spec, "create")
+	require.NoError(t, err)
+
+	precheck.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": precheck.Name}}
+	require.NoError(t, cl.Update(ctx, precheck))
+	precheck.Status.Failed = 1
+	if jobFailed {
+		precheck.Status.Conditions = []batchv1.JobCondition{{
+			Type:   batchv1.JobFailed,
+			Status: corev1.ConditionTrue,
+		}}
+	}
+	require.NoError(t, cl.Status().Update(ctx, precheck))
+
+	require.NoError(t, cl.Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      precheck.Name + "-failed",
+			Namespace: precheck.Namespace,
+			Labels:    map[string]string{"job-name": precheck.Name},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: job.CONTAINER_NAME_SNAPSHOT,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 1,
+					Reason:   "Error",
+				}},
+			}},
+		},
+	}))
+}
+
+func TestReconcilePrecheckWaitsForRetryAfterFailedPod(t *testing.T) {
+	ctx := context.Background()
+	r, cl, store, snap := precheckTestSetup(t)
+
+	_, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	failPrecheckPod(t, ctx, cl, store, snap, false)
+
+	done, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	assert.False(t, done)
+	assert.NotEqual(t, shopv1.SnapshotStateFailed, snap.Status.State)
+	assert.Contains(t, snap.Status.Message, "waiting for retry")
+
+	// The retry succeeds: the snapshot is sized and can start.
+	finishPrecheck(t, ctx, cl, store, snap, 15*testGi)
+
+	done, err = r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	assert.True(t, done)
+	assert.Equal(t, "20Gi", snap.Status.TempSize)
+}
+
+func TestReconcilePrecheckFailsWhenJobFailed(t *testing.T) {
+	ctx := context.Background()
+	r, cl, store, snap := precheckTestSetup(t)
+
+	_, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	failPrecheckPod(t, ctx, cl, store, snap, true)
+
+	done, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	assert.False(t, done)
+	assert.Equal(t, shopv1.SnapshotStateFailed, snap.Status.State)
+	assert.Contains(t, snap.Status.Message, "Snapshot storage precheck failed")
 }

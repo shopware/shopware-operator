@@ -333,6 +333,14 @@ func (r *StoreSnapshotBaseReconciler) reconcilePrecheck(
 		return false, nil
 	}
 	if state.HasErrors() {
+		// A failed pod is retried by the Job controller up to maxRetries. Only
+		// fail the snapshot once the Job itself has given up.
+		if !job.IsJobFailed(precheck) {
+			status.Message = fmt.Sprintf(
+				"Snapshot storage precheck attempt failed with exit code %d, waiting for retry of job %s",
+				state.ExitCode, precheck.Name)
+			return false, nil
+		}
 		return failed(fmt.Sprintf(
 			"Snapshot storage precheck failed. Check logs of job %s for more details. Exit code: %d",
 			precheck.Name, state.ExitCode))
