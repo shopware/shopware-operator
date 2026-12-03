@@ -104,24 +104,21 @@ func GetSnapshotPrecheckJob(
 // account and environment, but without the ephemeral temp volume, because that
 // volume is sized from this Job's result.
 func SnapshotPrecheckJob(store v1.Store, meta metav1.ObjectMeta, snapshot v1.StoreSnapshotSpec, subCommand string) *batchv1.Job {
-	volumes := make([]corev1.Volume, 0, len(snapshot.Container.Volumes))
-	dropped := make(map[string]struct{})
-	for _, volume := range snapshot.Container.Volumes {
-		if volume.Ephemeral != nil {
-			dropped[volume.Name] = struct{}{}
-			continue
-		}
-		volumes = append(volumes, volume)
-	}
-	mounts := make([]corev1.VolumeMount, 0, len(snapshot.Container.VolumeMounts))
-	for _, mount := range snapshot.Container.VolumeMounts {
-		if _, ok := dropped[mount.Name]; ok {
-			continue
-		}
-		mounts = append(mounts, mount)
+	// Only the temp volume is left out: it is sized from this Job's result.
+	// Other volumes, ephemeral ones included, stay so every container that
+	// references them remains valid.
+	volumes := snapshot.Container.Volumes
+	mounts := snapshot.Container.VolumeMounts
+	extraContainers := snapshot.Container.ExtraContainers
+	initContainers := snapshot.Container.InitContainers
+	if tempVolume, _, ok := findTempVolume(snapshot); ok {
+		volumes = withoutVolume(volumes, tempVolume.Name)
+		mounts = withoutVolumeMount(mounts, tempVolume.Name)
+		extraContainers = withoutVolumeReferences(extraContainers, tempVolume.Name)
+		initContainers = withoutVolumeReferences(initContainers, tempVolume.Name)
 	}
 
-	containers := append(util.DefaultContainerSecurityContexts(snapshot.Container.ExtraContainers), corev1.Container{
+	containers := append(util.DefaultContainerSecurityContexts(extraContainers), corev1.Container{
 		Name:            CONTAINER_NAME_SNAPSHOT,
 		VolumeMounts:    mounts,
 		ImagePullPolicy: snapshot.Container.ImagePullPolicy,
@@ -173,11 +170,54 @@ func SnapshotPrecheckJob(store v1.Store, meta metav1.ObjectMeta, snapshot v1.Sto
 					RestartPolicy:                 "Never",
 					Containers:                    containers,
 					SecurityContext:               util.DefaultPodSecurityContext(snapshot.Container.SecurityContext),
-					InitContainers:                util.DefaultContainerSecurityContexts(snapshot.Container.InitContainers),
+					InitContainers:                util.DefaultContainerSecurityContexts(initContainers),
 				},
 			},
 		},
 	}
+}
+
+// withoutVolume returns a copy of volumes without the named volume.
+func withoutVolume(volumes []corev1.Volume, name string) []corev1.Volume {
+	out := make([]corev1.Volume, 0, len(volumes))
+	for _, volume := range volumes {
+		if volume.Name != name {
+			out = append(out, volume)
+		}
+	}
+	return out
+}
+
+// withoutVolumeMount returns a copy of mounts without those of the named volume.
+func withoutVolumeMount(mounts []corev1.VolumeMount, name string) []corev1.VolumeMount {
+	out := make([]corev1.VolumeMount, 0, len(mounts))
+	for _, mount := range mounts {
+		if mount.Name != name {
+			out = append(out, mount)
+		}
+	}
+	return out
+}
+
+// withoutVolumeReferences returns copies of containers whose mounts and
+// devices no longer reference the named volume. The input is not changed.
+func withoutVolumeReferences(containers []corev1.Container, name string) []corev1.Container {
+	if containers == nil {
+		return nil
+	}
+	out := make([]corev1.Container, len(containers))
+	for i := range containers {
+		out[i] = *containers[i].DeepCopy()
+		out[i].VolumeMounts = withoutVolumeMount(out[i].VolumeMounts, name)
+		devices := make([]corev1.VolumeDevice, 0, len(out[i].VolumeDevices))
+		for _, device := range out[i].VolumeDevices {
+			if device.Name != name {
+				devices = append(devices, device)
+			}
+		}
+		out[i].VolumeDevices = devices
+	}
+	return out
 }
 
 // ConfiguredSnapshotTempSize is the temp size the snapshot Job gets without a

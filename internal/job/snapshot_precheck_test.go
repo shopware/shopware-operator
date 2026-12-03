@@ -224,3 +224,61 @@ func TestSnapshotPrecheckResult(t *testing.T) {
 	_, err = job.SnapshotPrecheckResult(context.Background(), c, precheck)
 	require.ErrorContains(t, err, "no succeeded precheck container")
 }
+
+func TestSnapshotPrecheckJobKeepsUnrelatedEphemeralVolumes(t *testing.T) {
+	store := v1.Store{ObjectMeta: metav1.ObjectMeta{Name: "test-store", Namespace: "test"}}
+	meta := metav1.ObjectMeta{Name: "test-snapshot", Namespace: "test"}
+	spec := v1.StoreSnapshotSpec{
+		Path: "s3://bucket/snapshot.zip",
+		Container: v1.ContainerSpec{
+			Image: "shopware:snapshot",
+			Volumes: []corev1.Volume{
+				ephemeralVolume("sidecar-scratch", "10Gi"),
+				ephemeralVolume("snapshot-storage", "100Gi"),
+			},
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "snapshot-storage", MountPath: "/snapshot-storage"},
+			},
+			ExtraContainers: []corev1.Container{{
+				Name: "sidecar",
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: "sidecar-scratch", MountPath: "/scratch"},
+					{Name: "snapshot-storage", MountPath: "/snapshot-storage"},
+				},
+			}},
+			InitContainers: []corev1.Container{{
+				Name:         "prepare",
+				VolumeMounts: []corev1.VolumeMount{{Name: "snapshot-storage", MountPath: "/snapshot-storage"}},
+			}},
+		},
+	}
+
+	result := job.SnapshotPrecheckJob(store, meta, spec, "create")
+	podSpec := result.Spec.Template.Spec
+
+	require.Len(t, podSpec.Volumes, 1)
+	assert.Equal(t, "sidecar-scratch", podSpec.Volumes[0].Name)
+
+	// Every mount in every container must reference a volume of the pod.
+	volumes := map[string]struct{}{}
+	for _, volume := range podSpec.Volumes {
+		volumes[volume.Name] = struct{}{}
+	}
+	for _, c := range append(append([]corev1.Container{}, podSpec.InitContainers...), podSpec.Containers...) {
+		for _, mount := range c.VolumeMounts {
+			assert.Contains(t, volumes, mount.Name, "container %s mounts missing volume %s", c.Name, mount.Name)
+		}
+	}
+
+	for _, c := range podSpec.Containers {
+		if c.Name == "sidecar" {
+			assert.Equal(t, []corev1.VolumeMount{{Name: "sidecar-scratch", MountPath: "/scratch"}}, c.VolumeMounts)
+		}
+	}
+	assert.Empty(t, snapshotContainer(t, result).VolumeMounts)
+
+	// The CR spec must not be changed.
+	assert.Len(t, spec.Container.Volumes, 2)
+	assert.Len(t, spec.Container.ExtraContainers[0].VolumeMounts, 2)
+	assert.Len(t, spec.Container.InitContainers[0].VolumeMounts, 1)
+}
