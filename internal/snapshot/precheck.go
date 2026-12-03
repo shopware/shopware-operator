@@ -11,9 +11,11 @@ import (
 	"go.uber.org/zap"
 )
 
-// BucketSizer reports the current-object size of an S3 bucket (live keys only).
+// BucketSizer reports S3 sizes: the current-object size of a bucket (live keys
+// only) and the size of a single object.
 type BucketSizer interface {
 	BucketUsage(ctx context.Context, bucket string) (bytes int64, objects int64, err error)
+	ObjectSize(ctx context.Context, bucket, object string) (int64, error)
 }
 
 type minioBucketSizer struct {
@@ -24,6 +26,14 @@ func (m minioBucketSizer) BucketUsage(ctx context.Context, bucket string) (int64
 	return sumObjectSizes(m.client.ListObjects(ctx, bucket, minio.ListObjectsOptions{
 		Recursive: true,
 	}))
+}
+
+func (m minioBucketSizer) ObjectSize(ctx context.Context, bucket, object string) (int64, error) {
+	info, err := m.client.StatObject(ctx, bucket, object, minio.StatObjectOptions{})
+	if err != nil {
+		return 0, err
+	}
+	return info.Size, nil
 }
 
 func newMinioClient(ctx context.Context, cfg config.S3Config) (*minio.Client, error) {
@@ -56,9 +66,68 @@ func (s *SnapshotService) precheckTempStorage(ctx context.Context, cfg *config.S
 		return fmt.Errorf("s3 size precheck: temp size must be positive")
 	}
 
+	total, err := s.listedS3Bytes(ctx, cfg)
+	if err != nil {
+		return err
+	}
+
+	required := requiredTempBytes(total)
+	logging.FromContext(ctx).Infow("Snapshot temp storage precheck",
+		zap.String("s3Size", formatBytes(total)),
+		zap.String("required", formatBytes(required)),
+		zap.String("tempSize", formatBytes(snapshotCtx.TempSizeBytes)),
+	)
+	if required > snapshotCtx.TempSizeBytes {
+		return fmt.Errorf("%w: listed %s (S3 current objects + archive) exceeds temp size %s",
+			ErrInsufficientTempSpace, formatBytes(required), formatBytes(snapshotCtx.TempSizeBytes))
+	}
+	return nil
+}
+
+// RequiredCreateTempBytes returns the temp storage a snapshot create needs:
+// the listed size of the store buckets plus the archive written next to them.
+// It returns 0 when S3 is not part of the snapshot.
+func (s *SnapshotService) RequiredCreateTempBytes(ctx context.Context, cfg *config.SnapshotConfig, includeS3 bool) (int64, error) {
+	if !includeS3 {
+		return 0, nil
+	}
+	total, err := s.listedS3Bytes(ctx, cfg)
+	if err != nil {
+		return 0, err
+	}
+	return requiredTempBytes(total), nil
+}
+
+// RequiredRestoreTempBytes returns the temp storage a snapshot restore needs:
+// the archive plus its extracted content. It returns 0 when the archive is not
+// an S3 URL, because a local archive cannot be sized before the pod starts.
+func (s *SnapshotService) RequiredRestoreTempBytes(ctx context.Context, backupFile string) (int64, error) {
+	bucket, object, err := parseS3URL(backupFile)
+	if err != nil {
+		return 0, nil
+	}
+
 	sizer, err := s.resolveSizer(ctx)
 	if err != nil {
-		return fmt.Errorf("s3 size precheck: %w", err)
+		return 0, fmt.Errorf("archive size precheck: %w", err)
+	}
+	size, err := sizer.ObjectSize(ctx, bucket, object)
+	if err != nil {
+		return 0, fmt.Errorf("archive size precheck: %s: %w", backupFile, err)
+	}
+
+	logging.FromContext(ctx).Infow("Snapshot archive size from S3",
+		zap.String("backupFile", backupFile),
+		zap.String("archiveSize", formatBytes(size)),
+	)
+	return requiredTempBytes(size), nil
+}
+
+// listedS3Bytes sums the current-object size of the store's private and public buckets.
+func (s *SnapshotService) listedS3Bytes(ctx context.Context, cfg *config.SnapshotConfig) (int64, error) {
+	sizer, err := s.resolveSizer(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("s3 size precheck: %w", err)
 	}
 
 	logger := logging.FromContext(ctx)
@@ -69,7 +138,7 @@ func (s *SnapshotService) precheckTempStorage(ctx context.Context, cfg *config.S
 		}
 	}
 	if len(buckets) == 0 {
-		return nil
+		return 0, nil
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -112,20 +181,9 @@ func (s *SnapshotService) precheckTempStorage(ctx context.Context, cfg *config.S
 		)
 	}
 	if err := joinSnapshotErrors(errs); err != nil {
-		return err
+		return 0, err
 	}
-
-	required := requiredTempBytes(total)
-	logger.Infow("Snapshot temp storage precheck",
-		zap.String("s3Size", formatBytes(total)),
-		zap.String("required", formatBytes(required)),
-		zap.String("tempSize", formatBytes(snapshotCtx.TempSizeBytes)),
-	)
-	if required > snapshotCtx.TempSizeBytes {
-		return fmt.Errorf("%w: listed %s (S3 current objects + archive) exceeds temp size %s",
-			ErrInsufficientTempSpace, formatBytes(required), formatBytes(snapshotCtx.TempSizeBytes))
-	}
-	return nil
+	return total, nil
 }
 
 func sumObjectSizes(objects <-chan minio.ObjectInfo) (int64, int64, error) {
@@ -175,4 +233,13 @@ func formatByteUnit(n, unit int64, suffix string) string {
 		return fmt.Sprintf("%d%s", int64(v), suffix)
 	}
 	return fmt.Sprintf("%.1f%s", v, suffix)
+}
+
+// PrecheckResult is what the `snapshot precheck` command writes to its
+// termination message, so the operator can size the temp volume of the real
+// snapshot Job.
+type PrecheckResult struct {
+	// RequiredBytes is the temp storage the snapshot needs. 0 means it could
+	// not be measured (no S3 in the snapshot, or a local restore archive).
+	RequiredBytes int64 `json:"requiredBytes"`
 }

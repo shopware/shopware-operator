@@ -27,6 +27,9 @@ var (
 	includeS3  = true
 	tempSize   = "100Gi"
 	labels     []string
+
+	precheckOperation  = "create"
+	precheckResultFile = "/dev/termination-log"
 )
 
 // Write errors into this file: /dev/termination-log when running in k8s
@@ -164,6 +167,60 @@ func main() {
 						zap.Duration("duration", time.Since(now)),
 					)
 
+					return nil
+				},
+			},
+			{
+				Name:  "precheck",
+				Usage: "Measure the temp storage a snapshot create or restore needs and write it to the result file",
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:        "operation",
+						Value:       precheckOperation,
+						Usage:       "Snapshot operation to size: create or restore",
+						Destination: &precheckOperation,
+					},
+					&cli.StringFlag{
+						Name:        "result-file",
+						Value:       precheckResultFile,
+						Usage:       "File the JSON result is written to (the container termination message in k8s)",
+						Destination: &precheckResultFile,
+					},
+				},
+				Action: func(ctx context.Context, c *cli.Command) error {
+					snapshotService := snapshot.NewSnapshotService(cfg, nil)
+
+					var (
+						required int64
+						err      error
+					)
+					switch precheckOperation {
+					case util.SnapshotSubCommandCreate:
+						required, err = snapshotService.RequiredCreateTempBytes(ctx, cfg, includeS3)
+					case util.SnapshotSubCommandRestore:
+						required, err = snapshotService.RequiredRestoreTempBytes(ctx, backupFile)
+					default:
+						return fmt.Errorf("invalid --operation %q: must be %s or %s",
+							precheckOperation, util.SnapshotSubCommandCreate, util.SnapshotSubCommandRestore)
+					}
+					if err != nil {
+						logger.Errorw("Snapshot precheck failed", zap.Error(err))
+						return fmt.Errorf("snapshot precheck failed: %w", err)
+					}
+
+					b, err := json.Marshal(snapshot.PrecheckResult{RequiredBytes: required})
+					if err != nil {
+						return fmt.Errorf("marshal precheck result: %w", err)
+					}
+					if err := os.WriteFile(precheckResultFile, b, 0644); err != nil {
+						return fmt.Errorf("write precheck result: %w", err)
+					}
+
+					logger.Infow("Snapshot precheck completed",
+						zap.String("operation", precheckOperation),
+						zap.String("backupFile", backupFile),
+						zap.Int64("requiredBytes", required),
+					)
 					return nil
 				},
 			},

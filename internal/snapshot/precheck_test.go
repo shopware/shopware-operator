@@ -16,7 +16,8 @@ type stubSizer struct {
 		bytes   int64
 		objects int64
 	}
-	err error
+	objects map[string]int64
+	err     error
 }
 
 func (s *stubSizer) BucketUsage(_ context.Context, bucket string) (int64, int64, error) {
@@ -25,6 +26,13 @@ func (s *stubSizer) BucketUsage(_ context.Context, bucket string) (int64, int64,
 	}
 	u := s.usage[bucket]
 	return u.bytes, u.objects, nil
+}
+
+func (s *stubSizer) ObjectSize(_ context.Context, bucket, object string) (int64, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	return s.objects[bucket+"/"+object], nil
 }
 
 func TestRequiredTempBytes(t *testing.T) {
@@ -159,6 +167,10 @@ type cancelOnOtherBucketSizer struct {
 	failErr    error
 }
 
+func (s *cancelOnOtherBucketSizer) ObjectSize(context.Context, string, string) (int64, error) {
+	return 0, nil
+}
+
 func (s *cancelOnOtherBucketSizer) BucketUsage(ctx context.Context, bucket string) (int64, int64, error) {
 	if bucket == s.failBucket {
 		return 0, 0, s.failErr
@@ -209,4 +221,54 @@ func TestPrecheckTempStorageRunsForMinIOEndpoint(t *testing.T) {
 func TestIsNoSpaceErrorDetectsInsufficientTempSpace(t *testing.T) {
 	err := fmt.Errorf("precheck: %w", ErrInsufficientTempSpace)
 	assert.True(t, IsNoSpaceError(err))
+}
+
+func TestRequiredCreateTempBytes(t *testing.T) {
+	svc := NewSnapshotService(
+		&config.SnapshotConfig{
+			S3: config.S3Config{PrivateBucket: "priv", PublicBucket: "pub"},
+		},
+		&stubSizer{
+			usage: map[string]struct {
+				bytes   int64
+				objects int64
+			}{
+				"priv": {bytes: 30, objects: 3},
+				"pub":  {bytes: 20, objects: 2},
+			},
+		},
+	)
+
+	required, err := svc.RequiredCreateTempBytes(context.Background(), svc.config, true)
+	require.NoError(t, err)
+	assert.Equal(t, int64(100), required)
+
+	required, err = svc.RequiredCreateTempBytes(context.Background(), svc.config, false)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), required)
+}
+
+func TestRequiredRestoreTempBytes(t *testing.T) {
+	svc := NewSnapshotService(&config.SnapshotConfig{}, &stubSizer{
+		objects: map[string]int64{"backups/store/snapshot.zip": 40},
+	})
+
+	required, err := svc.RequiredRestoreTempBytes(context.Background(), "s3://backups/store/snapshot.zip")
+	require.NoError(t, err)
+	assert.Equal(t, int64(80), required)
+}
+
+func TestRequiredRestoreTempBytesLocalArchive(t *testing.T) {
+	svc := NewSnapshotService(&config.SnapshotConfig{}, &stubSizer{err: fmt.Errorf("must not be called")})
+
+	required, err := svc.RequiredRestoreTempBytes(context.Background(), "/backups/snapshot.zip")
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), required)
+}
+
+func TestRequiredRestoreTempBytesStatError(t *testing.T) {
+	svc := NewSnapshotService(&config.SnapshotConfig{}, &stubSizer{err: fmt.Errorf("not found")})
+
+	_, err := svc.RequiredRestoreTempBytes(context.Background(), "s3://backups/snapshot.zip")
+	require.ErrorContains(t, err, "not found")
 }
