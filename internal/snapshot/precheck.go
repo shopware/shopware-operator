@@ -59,15 +59,25 @@ func (d sqlDatabaseSizer) SchemaDataBytes(ctx context.Context, schema string) (i
 	//nolint:errcheck
 	defer db.Close()
 
-	bytes, fresh, err := util.SchemaDataBytes(ctx, db, schema)
+	size, err := util.SchemaDataBytes(ctx, db, schema)
 	if err != nil {
 		return 0, err
 	}
-	if !fresh {
-		logging.FromContext(ctx).Warnw("Could not refresh table statistics, using the server's cached values",
-			zap.String("schema", schema))
+
+	logger := logging.FromContext(ctx).With(
+		zap.String("schema", schema),
+		zap.String("serverVersion", size.ServerVersion),
+		zap.Bool("mariadb", size.MariaDB),
+	)
+	switch {
+	case size.MariaDB:
+		logger.Infow("Read table statistics from MariaDB")
+	case size.StatsRefreshed:
+		logger.Infow("Read fresh table statistics from MySQL")
+	default:
+		logger.Warnw("Could not refresh MySQL table statistics, using the server's cached values")
 	}
-	return bytes, nil
+	return size.DataBytes, nil
 }
 
 func (s *SnapshotService) resolveDatabaseSizer(cfg *config.SnapshotConfig) (DatabaseSizer, error) {

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os/exec"
+	"strings"
 
 	"github.com/go-sql-driver/mysql"
 	v1 "github.com/shopware/shopware-operator/api/v1"
@@ -182,32 +183,63 @@ func TestSQLConnection(ctx context.Context, spec *DatabaseSpec) error {
 	return nil
 }
 
-// SchemaDataBytes returns the summed DATA_LENGTH of the base tables of schema:
-// the size of the rows without indexes, which is what a logical dump writes.
-// freshStats reports whether the statistics were refreshed for this query;
-// when false (servers without information_schema_stats_expiry, such as MySQL
-// 5.7 or MariaDB) the server's cached statistics were used.
-func SchemaDataBytes(ctx context.Context, db *sql.DB, schema string) (bytes int64, freshStats bool, err error) {
+// SchemaSize is the measured data size of a schema and the server it came from.
+type SchemaSize struct {
+	// DataBytes is the summed DATA_LENGTH of the schema's tables: the rows
+	// without indexes, which is what a logical dump writes.
+	DataBytes int64
+	// ServerVersion is the VERSION() string of the server.
+	ServerVersion string
+	// MariaDB is true when the server is MariaDB. MariaDB reads table
+	// statistics from InnoDB, which recalculates them after about 10% of a
+	// table's rows changed, so there is no cache to refresh.
+	MariaDB bool
+	// StatsRefreshed is true when MySQL's information_schema statistics cache
+	// was bypassed for this query (MySQL 8). False on MySQL 5.7, which has no
+	// such setting, and always false on MariaDB.
+	StatsRefreshed bool
+}
+
+// IsMariaDBVersion reports whether a VERSION() string is from MariaDB, for
+// example "10.11.6-MariaDB-1:10.11.6+maria~ubu2204-log".
+func IsMariaDBVersion(version string) bool {
+	return strings.Contains(strings.ToLower(version), "mariadb")
+}
+
+// schemaDataBytesQuery sums the table data of a schema. MariaDB reports
+// system-versioned tables (with row history) as 'SYSTEM VERSIONED' instead of
+// 'BASE TABLE'; MySQL never uses that value, so one query fits both.
+const schemaDataBytesQuery = "SELECT COALESCE(SUM(DATA_LENGTH), 0) FROM information_schema.TABLES " +
+	"WHERE TABLE_SCHEMA = ? AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')"
+
+// SchemaDataBytes measures the table data size of schema on MySQL or MariaDB.
+func SchemaDataBytes(ctx context.Context, db *sql.DB, schema string) (SchemaSize, error) {
+	var size SchemaSize
+
 	// The session variable only applies to one connection, so pin one.
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return 0, false, fmt.Errorf("get database connection: %w", err)
+		return size, fmt.Errorf("get database connection: %w", err)
 	}
 	//nolint:errcheck
 	defer conn.Close()
 
-	// MySQL 8 caches table statistics for 24h by default; read them fresh.
-	_, setErr := conn.ExecContext(ctx, "SET SESSION information_schema_stats_expiry = 0")
-
-	err = conn.QueryRowContext(ctx,
-		"SELECT COALESCE(SUM(DATA_LENGTH), 0) FROM information_schema.TABLES "+
-			"WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
-		schema,
-	).Scan(&bytes)
-	if err != nil {
-		return 0, false, fmt.Errorf("query schema data size: %w", err)
+	if err := conn.QueryRowContext(ctx, "SELECT VERSION()").Scan(&size.ServerVersion); err != nil {
+		return size, fmt.Errorf("query server version: %w", err)
 	}
-	return bytes, setErr == nil, nil
+	size.MariaDB = IsMariaDBVersion(size.ServerVersion)
+
+	if !size.MariaDB {
+		// MySQL 8 caches table statistics for 24h by default; read them fresh.
+		// MySQL 5.7 does not know the variable and keeps its cached values.
+		_, setErr := conn.ExecContext(ctx, "SET SESSION information_schema_stats_expiry = 0")
+		size.StatsRefreshed = setErr == nil
+	}
+
+	if err := conn.QueryRowContext(ctx, schemaDataBytesQuery, schema).Scan(&size.DataBytes); err != nil {
+		return size, fmt.Errorf("query schema data size: %w", err)
+	}
+	return size, nil
 }
 
 func databaseTLSConfig(spec *DatabaseSpec) (*tls.Config, error) {
