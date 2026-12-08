@@ -134,7 +134,9 @@ func GetMysqlShell(ctx context.Context, spec DatabaseSpec) *exec.Cmd {
 	)
 }
 
-func TestSQLConnection(ctx context.Context, spec *DatabaseSpec) error {
+// OpenSQLDB opens a connection pool to the database of spec, using TLS when
+// a CA is set. The caller closes it.
+func OpenSQLDB(spec *DatabaseSpec) (*sql.DB, error) {
 	port := spec.Port
 	if port == 0 {
 		port = 3306
@@ -149,16 +151,23 @@ func TestSQLConnection(ctx context.Context, spec *DatabaseSpec) error {
 	if len(spec.TLSCA) > 0 {
 		tlsConfig, err := databaseTLSConfig(spec)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		config.TLS = tlsConfig
 	}
 
 	connector, err := mysql.NewConnector(config)
 	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(connector), nil
+}
+
+func TestSQLConnection(ctx context.Context, spec *DatabaseSpec) error {
+	db, err := OpenSQLDB(spec)
+	if err != nil {
 		return err
 	}
-	db := sql.OpenDB(connector)
 	//nolint:errcheck
 	defer db.Close()
 	err = db.PingContext(ctx)
@@ -171,6 +180,34 @@ func TestSQLConnection(ctx context.Context, spec *DatabaseSpec) error {
 	}
 
 	return nil
+}
+
+// SchemaDataBytes returns the summed DATA_LENGTH of the base tables of schema:
+// the size of the rows without indexes, which is what a logical dump writes.
+// freshStats reports whether the statistics were refreshed for this query;
+// when false (servers without information_schema_stats_expiry, such as MySQL
+// 5.7 or MariaDB) the server's cached statistics were used.
+func SchemaDataBytes(ctx context.Context, db *sql.DB, schema string) (bytes int64, freshStats bool, err error) {
+	// The session variable only applies to one connection, so pin one.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("get database connection: %w", err)
+	}
+	//nolint:errcheck
+	defer conn.Close()
+
+	// MySQL 8 caches table statistics for 24h by default; read them fresh.
+	_, setErr := conn.ExecContext(ctx, "SET SESSION information_schema_stats_expiry = 0")
+
+	err = conn.QueryRowContext(ctx,
+		"SELECT COALESCE(SUM(DATA_LENGTH), 0) FROM information_schema.TABLES "+
+			"WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
+		schema,
+	).Scan(&bytes)
+	if err != nil {
+		return 0, false, fmt.Errorf("query schema data size: %w", err)
+	}
+	return bytes, setErr == nil, nil
 }
 
 func databaseTLSConfig(spec *DatabaseSpec) (*tls.Config, error) {

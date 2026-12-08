@@ -28,6 +28,8 @@ var (
 	tempSize   = "100Gi"
 	labels     []string
 
+	dbCompressionRatio = snapshot.DefaultDBCompressionRatio
+
 	precheckOperation  = "create"
 	precheckResultFile = "/dev/termination-log"
 )
@@ -86,6 +88,12 @@ func main() {
 				Value:       tempSize,
 				Usage:       "Allocated temp volume size compared against listed S3 object size (K8s format, default 100Gi)",
 				Destination: &tempSize,
+			},
+			&cli.FloatFlag{
+				Name:        "db-compression-ratio",
+				Value:       dbCompressionRatio,
+				Usage:       "Assumed compression ratio of the database dump, used to estimate its size from the table data size (1 = no compression)",
+				Destination: &dbCompressionRatio,
 			},
 			&cli.StringSliceFlag{
 				Name:        "label",
@@ -152,12 +160,13 @@ func main() {
 
 					now := time.Now()
 					if err := snapshotService.CreateBackup(ctx, cfg, &snapshot.SnapshotContext{
-						BackupFile:     backupFile,
-						TempArchiveDir: snapshotDir,
-						IncludeDB:      includeDB,
-						IncludeS3:      includeS3,
-						TempSizeBytes:  tempSizeBytes,
-						Labels:         parsedLabels,
+						BackupFile:         backupFile,
+						TempArchiveDir:     snapshotDir,
+						IncludeDB:          includeDB,
+						IncludeS3:          includeS3,
+						TempSizeBytes:      tempSizeBytes,
+						DBCompressionRatio: dbCompressionRatio,
+						Labels:             parsedLabels,
 					}); err != nil {
 						logger.Errorw("Backup failed", zap.Error(err))
 						return fmt.Errorf("backup failed: %w", err)
@@ -196,7 +205,11 @@ func main() {
 					)
 					switch precheckOperation {
 					case util.SnapshotSubCommandCreate:
-						required, err = snapshotService.RequiredCreateTempBytes(ctx, cfg, includeS3)
+						required, err = snapshotService.RequiredCreateTempBytes(ctx, cfg, &snapshot.SnapshotContext{
+							IncludeDB:          includeDB,
+							IncludeS3:          includeS3,
+							DBCompressionRatio: dbCompressionRatio,
+						})
 					case util.SnapshotSubCommandRestore:
 						required, err = snapshotService.RequiredRestoreTempBytes(ctx, backupFile)
 					default:

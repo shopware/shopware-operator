@@ -117,6 +117,10 @@ func SnapshotPrecheckJob(store v1.Store, meta metav1.ObjectMeta, snapshot v1.Sto
 		extraContainers = withoutVolumeReferences(extraContainers, tempVolume.Name)
 		initContainers = withoutVolumeReferences(initContainers, tempVolume.Name)
 	}
+	// The precheck measures the database, so it needs the same TLS files as
+	// the snapshot Job. Copy first so the CR's slices are not appended to.
+	volumes = append(append([]corev1.Volume{}, volumes...), store.GetDatabaseTLSVolumes()...)
+	mounts = append(append([]corev1.VolumeMount{}, mounts...), store.GetDatabaseTLSVolumeMounts()...)
 
 	containers := append(util.DefaultContainerSecurityContexts(extraContainers), corev1.Container{
 		Name:            CONTAINER_NAME_SNAPSHOT,

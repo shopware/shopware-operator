@@ -3,11 +3,13 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/shopware/shopware-operator/internal/config"
 	"github.com/shopware/shopware-operator/internal/logging"
+	"github.com/shopware/shopware-operator/internal/util"
 	"go.uber.org/zap"
 )
 
@@ -36,6 +38,49 @@ func (m minioBucketSizer) ObjectSize(ctx context.Context, bucket, object string)
 	return info.Size, nil
 }
 
+// DefaultDBCompressionRatio is the assumed zstd compression ratio of the
+// MySQL Shell dump relative to the table data size.
+const DefaultDBCompressionRatio = 3.0
+
+// DatabaseSizer reports the data size (rows without indexes) of a schema.
+type DatabaseSizer interface {
+	SchemaDataBytes(ctx context.Context, schema string) (int64, error)
+}
+
+type sqlDatabaseSizer struct {
+	spec util.DatabaseSpec
+}
+
+func (d sqlDatabaseSizer) SchemaDataBytes(ctx context.Context, schema string) (int64, error) {
+	db, err := util.OpenSQLDB(&d.spec)
+	if err != nil {
+		return 0, fmt.Errorf("open database: %w", err)
+	}
+	//nolint:errcheck
+	defer db.Close()
+
+	bytes, fresh, err := util.SchemaDataBytes(ctx, db, schema)
+	if err != nil {
+		return 0, err
+	}
+	if !fresh {
+		logging.FromContext(ctx).Warnw("Could not refresh table statistics, using the server's cached values",
+			zap.String("schema", schema))
+	}
+	return bytes, nil
+}
+
+func (s *SnapshotService) resolveDatabaseSizer(cfg *config.SnapshotConfig) (DatabaseSizer, error) {
+	if s.dbSizer != nil {
+		return s.dbSizer, nil
+	}
+	spec, err := databaseSpecFromConfig(cfg.Database)
+	if err != nil {
+		return nil, err
+	}
+	return sqlDatabaseSizer{spec: spec}, nil
+}
+
 func newMinioClient(ctx context.Context, cfg config.S3Config) (*minio.Client, error) {
 	cred, err := getAWSKeysWithAsumeRole(ctx, cfg)
 	if err != nil {
@@ -59,43 +104,107 @@ func (s *SnapshotService) resolveSizer(ctx context.Context) (BucketSizer, error)
 }
 
 func (s *SnapshotService) precheckTempStorage(ctx context.Context, cfg *config.SnapshotConfig, snapshotCtx *SnapshotContext) error {
-	if !snapshotCtx.IncludeS3 {
+	if !snapshotCtx.IncludeS3 && !snapshotCtx.IncludeDB {
 		return nil
 	}
 	if snapshotCtx.TempSizeBytes <= 0 {
-		return fmt.Errorf("s3 size precheck: temp size must be positive")
+		return fmt.Errorf("temp size precheck: temp size must be positive")
 	}
 
-	total, err := s.listedS3Bytes(ctx, cfg)
+	required, err := s.RequiredCreateTempBytes(ctx, cfg, snapshotCtx)
 	if err != nil {
 		return err
 	}
 
-	required := requiredTempBytes(total)
 	logging.FromContext(ctx).Infow("Snapshot temp storage precheck",
-		zap.String("s3Size", formatBytes(total)),
 		zap.String("required", formatBytes(required)),
 		zap.String("tempSize", formatBytes(snapshotCtx.TempSizeBytes)),
 	)
 	if required > snapshotCtx.TempSizeBytes {
-		return fmt.Errorf("%w: listed %s (S3 current objects + archive) exceeds temp size %s",
+		return fmt.Errorf("%w: estimated %s (S3 current objects + database dump + archive) exceeds temp size %s",
 			ErrInsufficientTempSpace, formatBytes(required), formatBytes(snapshotCtx.TempSizeBytes))
 	}
 	return nil
 }
 
 // RequiredCreateTempBytes returns the temp storage a snapshot create needs:
-// the listed size of the store buckets plus the archive written next to them.
-// It returns 0 when S3 is not part of the snapshot.
-func (s *SnapshotService) RequiredCreateTempBytes(ctx context.Context, cfg *config.SnapshotConfig, includeS3 bool) (int64, error) {
-	if !includeS3 {
-		return 0, nil
+// the listed size of the store buckets and the estimated database dump, plus
+// the archive written next to them. S3 and the database are measured only when
+// the snapshot includes them, in parallel.
+func (s *SnapshotService) RequiredCreateTempBytes(ctx context.Context, cfg *config.SnapshotConfig, snapshotCtx *SnapshotContext) (int64, error) {
+	ratio := snapshotCtx.DBCompressionRatio
+	if ratio == 0 {
+		ratio = DefaultDBCompressionRatio
 	}
-	total, err := s.listedS3Bytes(ctx, cfg)
-	if err != nil {
+	if ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return 0, fmt.Errorf("invalid database compression ratio %v: must be a positive number", ratio)
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg           sync.WaitGroup
+		s3Bytes      int64
+		dbDumpBytes  int64
+		s3Err, dbErr error
+	)
+	if snapshotCtx.IncludeS3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s3Bytes, s3Err = s.listedS3Bytes(ctx, cfg)
+			if s3Err != nil {
+				cancel()
+			}
+		}()
+	}
+	if snapshotCtx.IncludeDB {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dbDumpBytes, dbErr = s.estimatedDBDumpBytes(ctx, cfg, ratio)
+			if dbErr != nil {
+				cancel()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if err := joinSnapshotErrors([]error{s3Err, dbErr}); err != nil {
 		return 0, err
 	}
-	return requiredTempBytes(total), nil
+
+	required := requiredTempBytes(s3Bytes + dbDumpBytes)
+	logging.FromContext(ctx).Infow("Snapshot create temp storage estimate",
+		zap.String("s3Size", formatBytes(s3Bytes)),
+		zap.String("dbDumpSize", formatBytes(dbDumpBytes)),
+		zap.String("required", formatBytes(required)),
+	)
+	return required, nil
+}
+
+// estimatedDBDumpBytes estimates the compressed dump size: the table data
+// size (rows without indexes, which are rebuilt on load) divided by the
+// assumed zstd compression ratio, rounded up.
+func (s *SnapshotService) estimatedDBDumpBytes(ctx context.Context, cfg *config.SnapshotConfig, ratio float64) (int64, error) {
+	sizer, err := s.resolveDatabaseSizer(cfg)
+	if err != nil {
+		return 0, fmt.Errorf("database size precheck: %w", err)
+	}
+	dataBytes, err := sizer.SchemaDataBytes(ctx, cfg.Database.Database)
+	if err != nil {
+		return 0, fmt.Errorf("database size precheck: schema %s: %w", cfg.Database.Database, err)
+	}
+
+	dumpBytes := int64(math.Ceil(float64(dataBytes) / ratio))
+	logging.FromContext(ctx).Infow("Database size from table statistics",
+		zap.String("schema", cfg.Database.Database),
+		zap.String("dataSize", formatBytes(dataBytes)),
+		zap.Float64("compressionRatio", ratio),
+		zap.String("estimatedDumpSize", formatBytes(dumpBytes)),
+	)
+	return dumpBytes, nil
 }
 
 // RequiredRestoreTempBytes returns the temp storage a snapshot restore needs:

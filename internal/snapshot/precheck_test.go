@@ -97,12 +97,34 @@ func TestPrecheckTempStorageFits(t *testing.T) {
 			},
 		},
 	)
+	svc.WithDatabaseSizer(&stubDBSizer{bytes: 0})
 	err := svc.precheckTempStorage(context.Background(), svc.config, &SnapshotContext{
 		IncludeS3:     true,
 		IncludeDB:     true,
 		TempSizeBytes: 100,
 	})
 	require.NoError(t, err)
+}
+
+func TestPrecheckTempStorageCountsDatabaseDump(t *testing.T) {
+	svc := NewSnapshotService(
+		&config.SnapshotConfig{
+			S3:       config.S3Config{PrivateBucket: "priv"},
+			Database: config.DatabaseConfig{Database: "shopware"},
+		},
+		&stubSizer{usage: map[string]struct {
+			bytes   int64
+			objects int64
+		}{"priv": {bytes: 40, objects: 1}}},
+	).WithDatabaseSizer(&stubDBSizer{bytes: 30})
+
+	// 2 × (40 S3 + 30/3 dump) = 100 fits exactly; 99 does not.
+	ctx := &SnapshotContext{IncludeS3: true, IncludeDB: true, TempSizeBytes: 100}
+	require.NoError(t, svc.precheckTempStorage(context.Background(), svc.config, ctx))
+
+	ctx.TempSizeBytes = 99
+	err := svc.precheckTempStorage(context.Background(), svc.config, ctx)
+	require.ErrorIs(t, err, ErrInsufficientTempSpace)
 }
 
 func TestPrecheckTempStorageInsufficient(t *testing.T) {
@@ -223,29 +245,89 @@ func TestIsNoSpaceErrorDetectsInsufficientTempSpace(t *testing.T) {
 	assert.True(t, IsNoSpaceError(err))
 }
 
+type stubDBSizer struct {
+	bytes  int64
+	err    error
+	called bool
+	schema string
+}
+
+func (s *stubDBSizer) SchemaDataBytes(_ context.Context, schema string) (int64, error) {
+	s.called = true
+	s.schema = schema
+	return s.bytes, s.err
+}
+
 func TestRequiredCreateTempBytes(t *testing.T) {
+	tests := []struct {
+		name      string
+		includeS3 bool
+		includeDB bool
+		ratio     float64
+		want      int64
+	}{
+		{name: "nothing included", want: 0},
+		{name: "s3 only", includeS3: true, want: 2 * 50},
+		{name: "db only with default ratio", includeDB: true, want: 2 * 10},
+		{name: "s3 and db", includeS3: true, includeDB: true, want: 2 * (50 + 10)},
+		{name: "ratio 1 gives no compression credit", includeDB: true, ratio: 1, want: 2 * 30},
+		{name: "dump estimate rounds up", includeDB: true, ratio: 4, want: 2 * 8},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dbSizer := &stubDBSizer{bytes: 30}
+			svc := NewSnapshotService(
+				&config.SnapshotConfig{
+					S3:       config.S3Config{PrivateBucket: "priv", PublicBucket: "pub"},
+					Database: config.DatabaseConfig{Database: "shopware"},
+				},
+				&stubSizer{
+					usage: map[string]struct {
+						bytes   int64
+						objects int64
+					}{
+						"priv": {bytes: 30, objects: 3},
+						"pub":  {bytes: 20, objects: 2},
+					},
+				},
+			).WithDatabaseSizer(dbSizer)
+
+			required, err := svc.RequiredCreateTempBytes(context.Background(), svc.config, &SnapshotContext{
+				IncludeS3:          tt.includeS3,
+				IncludeDB:          tt.includeDB,
+				DBCompressionRatio: tt.ratio,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, required)
+			assert.Equal(t, tt.includeDB, dbSizer.called, "database queried only when included")
+			if tt.includeDB {
+				assert.Equal(t, "shopware", dbSizer.schema)
+			}
+		})
+	}
+}
+
+func TestRequiredCreateTempBytesDatabaseError(t *testing.T) {
 	svc := NewSnapshotService(
-		&config.SnapshotConfig{
-			S3: config.S3Config{PrivateBucket: "priv", PublicBucket: "pub"},
-		},
-		&stubSizer{
-			usage: map[string]struct {
-				bytes   int64
-				objects int64
-			}{
-				"priv": {bytes: 30, objects: 3},
-				"pub":  {bytes: 20, objects: 2},
-			},
-		},
-	)
+		&config.SnapshotConfig{Database: config.DatabaseConfig{Database: "shopware"}},
+		&stubSizer{},
+	).WithDatabaseSizer(&stubDBSizer{err: fmt.Errorf("access denied")})
 
-	required, err := svc.RequiredCreateTempBytes(context.Background(), svc.config, true)
-	require.NoError(t, err)
-	assert.Equal(t, int64(100), required)
+	_, err := svc.RequiredCreateTempBytes(context.Background(), svc.config, &SnapshotContext{
+		IncludeS3: true,
+		IncludeDB: true,
+	})
+	require.ErrorContains(t, err, "database size precheck: schema shopware: access denied")
+}
 
-	required, err = svc.RequiredCreateTempBytes(context.Background(), svc.config, false)
-	require.NoError(t, err)
-	assert.Equal(t, int64(0), required)
+func TestRequiredCreateTempBytesInvalidRatio(t *testing.T) {
+	svc := NewSnapshotService(&config.SnapshotConfig{}, &stubSizer{}).WithDatabaseSizer(&stubDBSizer{})
+
+	_, err := svc.RequiredCreateTempBytes(context.Background(), svc.config, &SnapshotContext{
+		IncludeDB:          true,
+		DBCompressionRatio: -1,
+	})
+	require.ErrorContains(t, err, "invalid database compression ratio")
 }
 
 func TestRequiredRestoreTempBytes(t *testing.T) {

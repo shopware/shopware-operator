@@ -282,3 +282,19 @@ func TestSnapshotPrecheckJobKeepsUnrelatedEphemeralVolumes(t *testing.T) {
 	assert.Len(t, spec.Container.ExtraContainers[0].VolumeMounts, 2)
 	assert.Len(t, spec.Container.InitContainers[0].VolumeMounts, 1)
 }
+
+func TestSnapshotPrecheckJobMountsDatabaseTLS(t *testing.T) {
+	store := v1.Store{ObjectMeta: metav1.ObjectMeta{Name: "test-store", Namespace: "test"}}
+	store.Spec.Database.TLS.SecretName = "db-tls"
+	meta := metav1.ObjectMeta{Name: "test-snapshot", Namespace: "test"}
+	spec := v1.StoreSnapshotSpec{
+		Path:      "s3://bucket/snapshot.zip",
+		Container: v1.ContainerSpec{Image: "shopware:snapshot"},
+	}
+
+	result := job.SnapshotPrecheckJob(store, meta, spec, "create")
+
+	assert.Equal(t, store.GetDatabaseTLSVolumes(), result.Spec.Template.Spec.Volumes)
+	assert.Equal(t, store.GetDatabaseTLSVolumeMounts(), snapshotContainer(t, result).VolumeMounts)
+	assert.Empty(t, spec.Container.Volumes, "CR spec must not be changed")
+}
