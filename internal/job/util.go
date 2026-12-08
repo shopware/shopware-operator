@@ -168,3 +168,18 @@ func deleteJobsByLabel(
 
 	return nil
 }
+
+// IsJobFailed reports whether the Job controller marked the Job as failed,
+// meaning its retries (backoffLimit) are used up or a pod failure policy
+// failed it. A failed pod alone does not fail the Job while retries remain.
+func IsJobFailed(j *batchv1.Job) bool {
+	if j == nil {
+		return false
+	}
+	for _, condition := range j.Status.Conditions {
+		if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}

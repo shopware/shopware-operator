@@ -3,17 +3,21 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/shopware/shopware-operator/internal/config"
 	"github.com/shopware/shopware-operator/internal/logging"
+	"github.com/shopware/shopware-operator/internal/util"
 	"go.uber.org/zap"
 )
 
-// BucketSizer reports the current-object size of an S3 bucket (live keys only).
+// BucketSizer reports S3 sizes: the current-object size of a bucket (live keys
+// only) and the size of a single object.
 type BucketSizer interface {
 	BucketUsage(ctx context.Context, bucket string) (bytes int64, objects int64, err error)
+	ObjectSize(ctx context.Context, bucket, object string) (int64, error)
 }
 
 type minioBucketSizer struct {
@@ -24,6 +28,67 @@ func (m minioBucketSizer) BucketUsage(ctx context.Context, bucket string) (int64
 	return sumObjectSizes(m.client.ListObjects(ctx, bucket, minio.ListObjectsOptions{
 		Recursive: true,
 	}))
+}
+
+func (m minioBucketSizer) ObjectSize(ctx context.Context, bucket, object string) (int64, error) {
+	info, err := m.client.StatObject(ctx, bucket, object, minio.StatObjectOptions{})
+	if err != nil {
+		return 0, err
+	}
+	return info.Size, nil
+}
+
+// DefaultDBCompressionRatio is the assumed zstd compression ratio of the
+// MySQL Shell dump relative to the table data size.
+const DefaultDBCompressionRatio = 3.0
+
+// DatabaseSizer reports the data size (rows without indexes) of a schema.
+type DatabaseSizer interface {
+	SchemaDataBytes(ctx context.Context, schema string) (int64, error)
+}
+
+type sqlDatabaseSizer struct {
+	spec util.DatabaseSpec
+}
+
+func (d sqlDatabaseSizer) SchemaDataBytes(ctx context.Context, schema string) (int64, error) {
+	db, err := util.OpenSQLDB(&d.spec)
+	if err != nil {
+		return 0, fmt.Errorf("open database: %w", err)
+	}
+	//nolint:errcheck
+	defer db.Close()
+
+	size, err := util.SchemaDataBytes(ctx, db, schema)
+	if err != nil {
+		return 0, err
+	}
+
+	logger := logging.FromContext(ctx).With(
+		zap.String("schema", schema),
+		zap.String("serverVersion", size.ServerVersion),
+		zap.Bool("mariadb", size.MariaDB),
+	)
+	switch {
+	case size.MariaDB:
+		logger.Infow("Read table statistics from MariaDB")
+	case size.StatsRefreshed:
+		logger.Infow("Read fresh table statistics from MySQL")
+	default:
+		logger.Warnw("Could not refresh MySQL table statistics, using the server's cached values")
+	}
+	return size.DataBytes, nil
+}
+
+func (s *SnapshotService) resolveDatabaseSizer(cfg *config.SnapshotConfig) (DatabaseSizer, error) {
+	if s.dbSizer != nil {
+		return s.dbSizer, nil
+	}
+	spec, err := databaseSpecFromConfig(cfg.Database)
+	if err != nil {
+		return nil, err
+	}
+	return sqlDatabaseSizer{spec: spec}, nil
 }
 
 func newMinioClient(ctx context.Context, cfg config.S3Config) (*minio.Client, error) {
@@ -49,16 +114,139 @@ func (s *SnapshotService) resolveSizer(ctx context.Context) (BucketSizer, error)
 }
 
 func (s *SnapshotService) precheckTempStorage(ctx context.Context, cfg *config.SnapshotConfig, snapshotCtx *SnapshotContext) error {
-	if !snapshotCtx.IncludeS3 {
+	if !snapshotCtx.IncludeS3 && !snapshotCtx.IncludeDB {
 		return nil
 	}
 	if snapshotCtx.TempSizeBytes <= 0 {
-		return fmt.Errorf("s3 size precheck: temp size must be positive")
+		return fmt.Errorf("temp size precheck: temp size must be positive")
+	}
+
+	required, err := s.RequiredCreateTempBytes(ctx, cfg, snapshotCtx)
+	if err != nil {
+		return err
+	}
+
+	logging.FromContext(ctx).Infow("Snapshot temp storage precheck",
+		zap.String("required", formatBytes(required)),
+		zap.String("tempSize", formatBytes(snapshotCtx.TempSizeBytes)),
+	)
+	if required > snapshotCtx.TempSizeBytes {
+		return fmt.Errorf("%w: estimated %s (S3 current objects + database dump + archive) exceeds temp size %s",
+			ErrInsufficientTempSpace, formatBytes(required), formatBytes(snapshotCtx.TempSizeBytes))
+	}
+	return nil
+}
+
+// RequiredCreateTempBytes returns the temp storage a snapshot create needs:
+// the listed size of the store buckets and the estimated database dump, plus
+// the archive written next to them. S3 and the database are measured only when
+// the snapshot includes them, in parallel.
+func (s *SnapshotService) RequiredCreateTempBytes(ctx context.Context, cfg *config.SnapshotConfig, snapshotCtx *SnapshotContext) (int64, error) {
+	ratio := snapshotCtx.DBCompressionRatio
+	if ratio == 0 {
+		ratio = DefaultDBCompressionRatio
+	}
+	if ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return 0, fmt.Errorf("invalid database compression ratio %v: must be a positive number", ratio)
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg           sync.WaitGroup
+		s3Bytes      int64
+		dbDumpBytes  int64
+		s3Err, dbErr error
+	)
+	if snapshotCtx.IncludeS3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s3Bytes, s3Err = s.listedS3Bytes(ctx, cfg)
+			if s3Err != nil {
+				cancel()
+			}
+		}()
+	}
+	if snapshotCtx.IncludeDB {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dbDumpBytes, dbErr = s.estimatedDBDumpBytes(ctx, cfg, ratio)
+			if dbErr != nil {
+				cancel()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if err := joinSnapshotErrors([]error{s3Err, dbErr}); err != nil {
+		return 0, err
+	}
+
+	required := requiredTempBytes(s3Bytes + dbDumpBytes)
+	logging.FromContext(ctx).Infow("Snapshot create temp storage estimate",
+		zap.String("s3Size", formatBytes(s3Bytes)),
+		zap.String("dbDumpSize", formatBytes(dbDumpBytes)),
+		zap.String("required", formatBytes(required)),
+	)
+	return required, nil
+}
+
+// estimatedDBDumpBytes estimates the compressed dump size: the table data
+// size (rows without indexes, which are rebuilt on load) divided by the
+// assumed zstd compression ratio, rounded up.
+func (s *SnapshotService) estimatedDBDumpBytes(ctx context.Context, cfg *config.SnapshotConfig, ratio float64) (int64, error) {
+	sizer, err := s.resolveDatabaseSizer(cfg)
+	if err != nil {
+		return 0, fmt.Errorf("database size precheck: %w", err)
+	}
+	dataBytes, err := sizer.SchemaDataBytes(ctx, cfg.Database.Database)
+	if err != nil {
+		return 0, fmt.Errorf("database size precheck: schema %s: %w", cfg.Database.Database, err)
+	}
+
+	dumpBytes := int64(math.Ceil(float64(dataBytes) / ratio))
+	logging.FromContext(ctx).Infow("Database size from table statistics",
+		zap.String("schema", cfg.Database.Database),
+		zap.String("dataSize", formatBytes(dataBytes)),
+		zap.Float64("compressionRatio", ratio),
+		zap.String("estimatedDumpSize", formatBytes(dumpBytes)),
+	)
+	return dumpBytes, nil
+}
+
+// RequiredRestoreTempBytes returns the temp storage a snapshot restore needs:
+// the archive plus its extracted content. It returns 0 when the archive is not
+// an S3 URL, because a local archive cannot be sized before the pod starts.
+func (s *SnapshotService) RequiredRestoreTempBytes(ctx context.Context, backupFile string) (int64, error) {
+	bucket, object, err := parseS3URL(backupFile)
+	if err != nil {
+		return 0, nil
 	}
 
 	sizer, err := s.resolveSizer(ctx)
 	if err != nil {
-		return fmt.Errorf("s3 size precheck: %w", err)
+		return 0, fmt.Errorf("archive size precheck: %w", err)
+	}
+	size, err := sizer.ObjectSize(ctx, bucket, object)
+	if err != nil {
+		return 0, fmt.Errorf("archive size precheck: %s: %w", backupFile, err)
+	}
+
+	logging.FromContext(ctx).Infow("Snapshot archive size from S3",
+		zap.String("backupFile", backupFile),
+		zap.String("archiveSize", formatBytes(size)),
+	)
+	return requiredTempBytes(size), nil
+}
+
+// listedS3Bytes sums the current-object size of the store's private and public buckets.
+func (s *SnapshotService) listedS3Bytes(ctx context.Context, cfg *config.SnapshotConfig) (int64, error) {
+	sizer, err := s.resolveSizer(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("s3 size precheck: %w", err)
 	}
 
 	logger := logging.FromContext(ctx)
@@ -69,7 +257,7 @@ func (s *SnapshotService) precheckTempStorage(ctx context.Context, cfg *config.S
 		}
 	}
 	if len(buckets) == 0 {
-		return nil
+		return 0, nil
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -112,20 +300,9 @@ func (s *SnapshotService) precheckTempStorage(ctx context.Context, cfg *config.S
 		)
 	}
 	if err := joinSnapshotErrors(errs); err != nil {
-		return err
+		return 0, err
 	}
-
-	required := requiredTempBytes(total)
-	logger.Infow("Snapshot temp storage precheck",
-		zap.String("s3Size", formatBytes(total)),
-		zap.String("required", formatBytes(required)),
-		zap.String("tempSize", formatBytes(snapshotCtx.TempSizeBytes)),
-	)
-	if required > snapshotCtx.TempSizeBytes {
-		return fmt.Errorf("%w: listed %s (S3 current objects + archive) exceeds temp size %s",
-			ErrInsufficientTempSpace, formatBytes(required), formatBytes(snapshotCtx.TempSizeBytes))
-	}
-	return nil
+	return total, nil
 }
 
 func sumObjectSizes(objects <-chan minio.ObjectInfo) (int64, int64, error) {
@@ -175,4 +352,13 @@ func formatByteUnit(n, unit int64, suffix string) string {
 		return fmt.Sprintf("%d%s", int64(v), suffix)
 	}
 	return fmt.Sprintf("%.1f%s", v, suffix)
+}
+
+// PrecheckResult is what the `snapshot precheck` command writes to its
+// termination message, so the operator can size the temp volume of the real
+// snapshot Job.
+type PrecheckResult struct {
+	// RequiredBytes is the temp storage the snapshot needs. 0 means it could
+	// not be measured (no S3 in the snapshot, or a local restore archive).
+	RequiredBytes int64 `json:"requiredBytes"`
 }

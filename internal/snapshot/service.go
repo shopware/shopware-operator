@@ -24,7 +24,11 @@ type SnapshotContext struct {
 	IncludeS3      bool
 	// TempSizeBytes is the allocated temp volume cap from --temp-size (default 100Gi).
 	TempSizeBytes int64
-	Labels        map[string]string
+	// DBCompressionRatio is the assumed zstd ratio of the database dump, used
+	// to estimate the dump size from the table data size. 0 means
+	// DefaultDBCompressionRatio.
+	DBCompressionRatio float64
+	Labels             map[string]string
 }
 
 type TarEntry struct {
@@ -35,8 +39,9 @@ type TarEntry struct {
 
 // SnapshotService handles backup operations
 type SnapshotService struct {
-	config *config.SnapshotConfig
-	sizer  BucketSizer
+	config  *config.SnapshotConfig
+	sizer   BucketSizer
+	dbSizer DatabaseSizer
 }
 
 func NewSnapshotService(cfg *config.SnapshotConfig, sizer BucketSizer) *SnapshotService {
@@ -44,6 +49,13 @@ func NewSnapshotService(cfg *config.SnapshotConfig, sizer BucketSizer) *Snapshot
 		config: cfg,
 		sizer:  sizer,
 	}
+}
+
+// WithDatabaseSizer replaces the database sizer, which otherwise connects to
+// the configured database. Used by tests.
+func (s *SnapshotService) WithDatabaseSizer(dbSizer DatabaseSizer) *SnapshotService {
+	s.dbSizer = dbSizer
+	return s
 }
 
 func (s *SnapshotService) restoreS3(ctx context.Context, cfg config.S3Config, directory string) error {

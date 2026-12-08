@@ -376,6 +376,6 @@ func TestSnapshotCreateJobPassesDefaultTempSize(t *testing.T) {
 		"create",
 		"--backup-file", "/tmp/snapshot.zip",
 		"--tempdir", "/temp",
-		"--temp-size", "20Gi",
+		"--temp-size", "100Gi",
 	}, result.Spec.Template.Spec.Containers[0].Args)
 }

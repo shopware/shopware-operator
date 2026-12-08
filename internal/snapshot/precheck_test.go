@@ -16,7 +16,8 @@ type stubSizer struct {
 		bytes   int64
 		objects int64
 	}
-	err error
+	objects map[string]int64
+	err     error
 }
 
 func (s *stubSizer) BucketUsage(_ context.Context, bucket string) (int64, int64, error) {
@@ -25,6 +26,13 @@ func (s *stubSizer) BucketUsage(_ context.Context, bucket string) (int64, int64,
 	}
 	u := s.usage[bucket]
 	return u.bytes, u.objects, nil
+}
+
+func (s *stubSizer) ObjectSize(_ context.Context, bucket, object string) (int64, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	return s.objects[bucket+"/"+object], nil
 }
 
 func TestRequiredTempBytes(t *testing.T) {
@@ -89,12 +97,34 @@ func TestPrecheckTempStorageFits(t *testing.T) {
 			},
 		},
 	)
+	svc.WithDatabaseSizer(&stubDBSizer{bytes: 0})
 	err := svc.precheckTempStorage(context.Background(), svc.config, &SnapshotContext{
 		IncludeS3:     true,
 		IncludeDB:     true,
 		TempSizeBytes: 100,
 	})
 	require.NoError(t, err)
+}
+
+func TestPrecheckTempStorageCountsDatabaseDump(t *testing.T) {
+	svc := NewSnapshotService(
+		&config.SnapshotConfig{
+			S3:       config.S3Config{PrivateBucket: "priv"},
+			Database: config.DatabaseConfig{Database: "shopware"},
+		},
+		&stubSizer{usage: map[string]struct {
+			bytes   int64
+			objects int64
+		}{"priv": {bytes: 40, objects: 1}}},
+	).WithDatabaseSizer(&stubDBSizer{bytes: 30})
+
+	// 2 × (40 S3 + 30/3 dump) = 100 fits exactly; 99 does not.
+	ctx := &SnapshotContext{IncludeS3: true, IncludeDB: true, TempSizeBytes: 100}
+	require.NoError(t, svc.precheckTempStorage(context.Background(), svc.config, ctx))
+
+	ctx.TempSizeBytes = 99
+	err := svc.precheckTempStorage(context.Background(), svc.config, ctx)
+	require.ErrorIs(t, err, ErrInsufficientTempSpace)
 }
 
 func TestPrecheckTempStorageInsufficient(t *testing.T) {
@@ -159,6 +189,10 @@ type cancelOnOtherBucketSizer struct {
 	failErr    error
 }
 
+func (s *cancelOnOtherBucketSizer) ObjectSize(context.Context, string, string) (int64, error) {
+	return 0, nil
+}
+
 func (s *cancelOnOtherBucketSizer) BucketUsage(ctx context.Context, bucket string) (int64, int64, error) {
 	if bucket == s.failBucket {
 		return 0, 0, s.failErr
@@ -209,4 +243,114 @@ func TestPrecheckTempStorageRunsForMinIOEndpoint(t *testing.T) {
 func TestIsNoSpaceErrorDetectsInsufficientTempSpace(t *testing.T) {
 	err := fmt.Errorf("precheck: %w", ErrInsufficientTempSpace)
 	assert.True(t, IsNoSpaceError(err))
+}
+
+type stubDBSizer struct {
+	bytes  int64
+	err    error
+	called bool
+	schema string
+}
+
+func (s *stubDBSizer) SchemaDataBytes(_ context.Context, schema string) (int64, error) {
+	s.called = true
+	s.schema = schema
+	return s.bytes, s.err
+}
+
+func TestRequiredCreateTempBytes(t *testing.T) {
+	tests := []struct {
+		name      string
+		includeS3 bool
+		includeDB bool
+		ratio     float64
+		want      int64
+	}{
+		{name: "nothing included", want: 0},
+		{name: "s3 only", includeS3: true, want: 2 * 50},
+		{name: "db only with default ratio", includeDB: true, want: 2 * 10},
+		{name: "s3 and db", includeS3: true, includeDB: true, want: 2 * (50 + 10)},
+		{name: "ratio 1 gives no compression credit", includeDB: true, ratio: 1, want: 2 * 30},
+		{name: "dump estimate rounds up", includeDB: true, ratio: 4, want: 2 * 8},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dbSizer := &stubDBSizer{bytes: 30}
+			svc := NewSnapshotService(
+				&config.SnapshotConfig{
+					S3:       config.S3Config{PrivateBucket: "priv", PublicBucket: "pub"},
+					Database: config.DatabaseConfig{Database: "shopware"},
+				},
+				&stubSizer{
+					usage: map[string]struct {
+						bytes   int64
+						objects int64
+					}{
+						"priv": {bytes: 30, objects: 3},
+						"pub":  {bytes: 20, objects: 2},
+					},
+				},
+			).WithDatabaseSizer(dbSizer)
+
+			required, err := svc.RequiredCreateTempBytes(context.Background(), svc.config, &SnapshotContext{
+				IncludeS3:          tt.includeS3,
+				IncludeDB:          tt.includeDB,
+				DBCompressionRatio: tt.ratio,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, required)
+			assert.Equal(t, tt.includeDB, dbSizer.called, "database queried only when included")
+			if tt.includeDB {
+				assert.Equal(t, "shopware", dbSizer.schema)
+			}
+		})
+	}
+}
+
+func TestRequiredCreateTempBytesDatabaseError(t *testing.T) {
+	svc := NewSnapshotService(
+		&config.SnapshotConfig{Database: config.DatabaseConfig{Database: "shopware"}},
+		&stubSizer{},
+	).WithDatabaseSizer(&stubDBSizer{err: fmt.Errorf("access denied")})
+
+	_, err := svc.RequiredCreateTempBytes(context.Background(), svc.config, &SnapshotContext{
+		IncludeS3: true,
+		IncludeDB: true,
+	})
+	require.ErrorContains(t, err, "database size precheck: schema shopware: access denied")
+}
+
+func TestRequiredCreateTempBytesInvalidRatio(t *testing.T) {
+	svc := NewSnapshotService(&config.SnapshotConfig{}, &stubSizer{}).WithDatabaseSizer(&stubDBSizer{})
+
+	_, err := svc.RequiredCreateTempBytes(context.Background(), svc.config, &SnapshotContext{
+		IncludeDB:          true,
+		DBCompressionRatio: -1,
+	})
+	require.ErrorContains(t, err, "invalid database compression ratio")
+}
+
+func TestRequiredRestoreTempBytes(t *testing.T) {
+	svc := NewSnapshotService(&config.SnapshotConfig{}, &stubSizer{
+		objects: map[string]int64{"backups/store/snapshot.zip": 40},
+	})
+
+	required, err := svc.RequiredRestoreTempBytes(context.Background(), "s3://backups/store/snapshot.zip")
+	require.NoError(t, err)
+	assert.Equal(t, int64(80), required)
+}
+
+func TestRequiredRestoreTempBytesLocalArchive(t *testing.T) {
+	svc := NewSnapshotService(&config.SnapshotConfig{}, &stubSizer{err: fmt.Errorf("must not be called")})
+
+	required, err := svc.RequiredRestoreTempBytes(context.Background(), "/backups/snapshot.zip")
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), required)
+}
+
+func TestRequiredRestoreTempBytesStatError(t *testing.T) {
+	svc := NewSnapshotService(&config.SnapshotConfig{}, &stubSizer{err: fmt.Errorf("not found")})
+
+	_, err := svc.RequiredRestoreTempBytes(context.Background(), "s3://backups/snapshot.zip")
+	require.ErrorContains(t, err, "not found")
 }
