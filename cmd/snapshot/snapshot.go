@@ -92,7 +92,7 @@ func main() {
 			&cli.FloatFlag{
 				Name:        "db-compression-ratio",
 				Value:       dbCompressionRatio,
-				Usage:       "Assumed compression ratio of the database dump, used to estimate its size from the table data size (1 = no compression)",
+				Usage:       "Assumed compression ratio of the database dump (default 1.0 = no compression)",
 				Destination: &dbCompressionRatio,
 			},
 			&cli.StringSliceFlag{
