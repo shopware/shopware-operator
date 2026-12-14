@@ -68,6 +68,7 @@ func (r RedisQueue) EnvVars() []corev1.EnvVar {
 	}
 }
 
+// +kubebuilder:validation:XValidation:rule="(has(self.dsn) && size(self.dsn) > 0) || has(self.dsnSecretRef) || (has(self.accessKeyRef) == has(self.secretAccessKeyRef))",message="accessKeyRef and secretAccessKeyRef must both be set when not using dsn or dsnSecretRef"
 type SQSSpec struct {
 	// +kubebuilder:description="Full symfony messenger SQS DSN. Takes precedence over all other fields."
 	DSN string `json:"dsn,omitempty"`
