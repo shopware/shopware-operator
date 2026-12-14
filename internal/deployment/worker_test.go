@@ -376,7 +376,7 @@ func TestWorkerDeploymentQueueLabels(t *testing.T) {
 	})
 }
 
-func TestWorkerQueuesSkipFailureTransport(t *testing.T) {
+func TestWorkerQueuesSkipIgnoredTransports(t *testing.T) {
 	store := v1.Store{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-store", Namespace: "test"},
 		Spec:       v1.StoreSpec{SecretName: "store-secret", Container: v1.ContainerSpec{Replicas: 1}},
@@ -385,6 +385,7 @@ func TestWorkerQueuesSkipFailureTransport(t *testing.T) {
 		{Name: "async", Count: 1},
 		{Name: deployment.FailureTransportName, Count: 5},
 		{Name: "low_priority", Count: 0},
+		{Name: deployment.DeadLetterTransportName, Count: 7},
 	}
 
 	assert.Equal(t, []string{"async", "low_priority"}, deployment.WorkerQueues(store))
@@ -396,6 +397,7 @@ func TestWorkerQueuesSkipFailureTransport(t *testing.T) {
 		args := strings.Join(workers[0].Spec.Template.Spec.Containers[len(workers[0].Spec.Template.Spec.Containers)-1].Args, " ")
 		assert.Contains(t, args, "messenger:consume async low_priority --time-limit=300")
 		assert.NotContains(t, args, deployment.FailureTransportName)
+		assert.NotContains(t, args, deployment.DeadLetterTransportName)
 	})
 
 	t.Run("keda creates no deployment or scaled object for failed", func(t *testing.T) {
@@ -407,6 +409,7 @@ func TestWorkerQueuesSkipFailureTransport(t *testing.T) {
 		require.Len(t, workers, 2)
 		for _, w := range workers {
 			assert.NotEqual(t, deployment.FailureTransportName, w.Labels[util.ShopwareKey("worker.queue")])
+			assert.NotEqual(t, deployment.DeadLetterTransportName, w.Labels[util.ShopwareKey("worker.queue")])
 		}
 
 		objects, err := deployment.WorkerScaledObjects(kedaStore, "http://metrics")
@@ -414,13 +417,17 @@ func TestWorkerQueuesSkipFailureTransport(t *testing.T) {
 		require.Len(t, objects, 2)
 		for _, o := range objects {
 			assert.NotEqual(t, deployment.FailureTransportName, o.Labels[util.ShopwareKey("worker.queue")])
+			assert.NotEqual(t, deployment.DeadLetterTransportName, o.Labels[util.ShopwareKey("worker.queue")])
 		}
 	})
 
-	t.Run("only failed transport yields no workers", func(t *testing.T) {
-		onlyFailed := store
-		onlyFailed.Status.QueueState.Transports = []v1.QueueTransportStats{{Name: deployment.FailureTransportName}}
-		workers, err := deployment.WorkerDeployments(onlyFailed)
+	t.Run("only ignored transports yield no workers", func(t *testing.T) {
+		onlyIgnored := store
+		onlyIgnored.Status.QueueState.Transports = []v1.QueueTransportStats{
+			{Name: deployment.FailureTransportName},
+			{Name: deployment.DeadLetterTransportName},
+		}
+		workers, err := deployment.WorkerDeployments(onlyIgnored)
 		require.NoError(t, err)
 		assert.Empty(t, workers)
 	})
