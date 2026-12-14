@@ -446,14 +446,16 @@ func TestReconcileResourcesCreatesWorkerPerQueue(t *testing.T) {
 		{Name: "async", Count: 5},
 		{Name: "failed", Count: 1},
 		{Name: "low_priority", Count: 0},
+		{Name: "dead_letter", Count: 2},
 	}
 
 	staleWorker := deployment.WorkerDeployment(*store, []string{"mail"})
 	staleFailedWorker := deployment.WorkerDeployment(*store, []string{"failed"})
+	staleDeadLetterWorker := deployment.WorkerDeployment(*store, []string{"dead_letter"})
 	scheme := testScheme(t)
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(dbSecret(), staleWorker, staleFailedWorker).
+		WithObjects(dbSecret(), staleWorker, staleFailedWorker, staleDeadLetterWorker).
 		Build()
 	m := manager.NewStoreStateManager(&base.Base{
 		Client:             c,
@@ -477,7 +479,7 @@ func TestReconcileResourcesCreatesWorkerPerQueue(t *testing.T) {
 	assert.ElementsMatch(t, []string{
 		"test-store-store-worker-async",
 		"test-store-store-worker-low-priority-e718f68a",
-	}, names, "one worker per transport except failed, stale workers cleaned up")
+	}, names, "one worker per transport except failed and dead_letter, stale workers cleaned up")
 
 	queueByName := map[string]string{
 		"test-store-store-worker-async":                 "async",
@@ -505,6 +507,9 @@ func TestReconcileResourcesCombinedWorkerWithoutKeda(t *testing.T) {
 		{
 			Name: "email", Count: 5,
 		},
+		{
+			Name: "dead_letter", Count: 5,
+		},
 	}
 	m, c := newTestManager(t, dbSecret())
 
@@ -516,6 +521,7 @@ func TestReconcileResourcesCombinedWorkerWithoutKeda(t *testing.T) {
 	assert.Contains(t, worker.Spec.Template.Spec.Containers[0].Args[0],
 		"messenger:consume async low_priority email --time-limit=300")
 	assert.NotContains(t, worker.Spec.Template.Spec.Containers[0].Args[0], "failed")
+	assert.NotContains(t, worker.Spec.Template.Spec.Containers[0].Args[0], "dead_letter")
 }
 
 func TestReconcileResourcesCreatesScaledObjectsWhenKedaEnabled(t *testing.T) {
