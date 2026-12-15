@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.14.0](https://github.com/shopware/shopware-operator/compare/1.13.0...v1.14.0) (2026-12-15)
+
+
+### Features
+
+* add support for extra-objects in helm chart ([c0029f1](https://github.com/shopware/shopware-operator/commit/c0029f1eee6eea6fd77f143f3ab46fd9467f3bc8))
+* add support for extra-objects in helm chart ([cb5ec94](https://github.com/shopware/shopware-operator/commit/cb5ec941f918b4b137415c0acbb7f617e2e45497))
+
 ## [1.13.0](https://github.com/shopware/shopware-operator/compare/1.12.4...v1.13.0) (2026-11-26)
 
 
