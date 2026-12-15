@@ -19,9 +19,14 @@ import (
 )
 
 const (
-	workerTimeLimitSeconds int64 = 300
-	FailureTransportName         = "failed"
+	workerTimeLimitSeconds  int64 = 300
+	FailureTransportName          = "failed"
+	DeadLetterTransportName       = "dead_letter"
 )
+
+func isIgnoredTransport(name string) bool {
+	return name == FailureTransportName || name == DeadLetterTransportName
+}
 
 func WorkerQueues(store v1.Store) []string {
 	if len(store.Status.QueueState.Transports) == 0 {
@@ -30,7 +35,7 @@ func WorkerQueues(store v1.Store) []string {
 
 	queues := make([]string, 0, len(store.Status.QueueState.Transports))
 	for _, transport := range store.Status.QueueState.Transports {
-		if transport.Name == FailureTransportName {
+		if isIgnoredTransport(transport.Name) {
 			continue
 		}
 		queues = append(queues, transport.Name)

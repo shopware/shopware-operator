@@ -689,3 +689,83 @@ func TestEnsureStoreSecret_IgnoresTidewaysSecretWhenDisabled(t *testing.T) {
 		t.Error("expected tideways-api-key to be removed when tideways is disabled")
 	}
 }
+
+func TestEnsureStoreSecret_CopiesSQSSecrets(t *testing.T) {
+	ctx := context.Background()
+	sqsSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "sqs", Namespace: "default"},
+		Data: map[string][]byte{
+			"dsn":    []byte("sqs://default/messages?region=eu-central-1"),
+			"access": []byte("access-id"),
+			"secret": []byte("secret-key"),
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	t.Run("credentials", func(t *testing.T) {
+		store := createTestStore()
+		store.Spec.Worker = v1.WorkerSpec{Adapter: v1.WorkerAdapterSQS, SQS: v1.SQSSpec{
+			AccessKeyRef:       &v1.SecretRef{Name: "sqs", Key: "access"},
+			SecretAccessKeyRef: &v1.SecretRef{Name: "sqs", Key: "secret"},
+		}}
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(store, createDBSecret(), sqsSecret).Build()
+
+		storeSecret, err := EnsureStoreSecret(ctx, fakeClient, store)
+		if err != nil {
+			t.Fatalf("EnsureStoreSecret failed: %v", err)
+		}
+		if got := string(storeSecret.Data["sqs-access-key-id"]); got != "access-id" {
+			t.Errorf("expected sqs-access-key-id to be %q, got %q", "access-id", got)
+		}
+		if got := string(storeSecret.Data["sqs-secret-access-key"]); got != "secret-key" {
+			t.Errorf("expected sqs-secret-access-key to be %q, got %q", "secret-key", got)
+		}
+		if _, ok := storeSecret.Data["sqs-dsn"]; ok {
+			t.Errorf("expected sqs-dsn to be absent")
+		}
+	})
+
+	t.Run("dsn secret wins over credentials", func(t *testing.T) {
+		store := createTestStore()
+		store.Spec.Worker = v1.WorkerSpec{Adapter: v1.WorkerAdapterSQS, SQS: v1.SQSSpec{
+			DSNSecretRef:       &v1.SecretRef{Name: "sqs", Key: "dsn"},
+			AccessKeyRef:       &v1.SecretRef{Name: "sqs", Key: "access"},
+			SecretAccessKeyRef: &v1.SecretRef{Name: "sqs", Key: "secret"},
+		}}
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(store, createDBSecret(), sqsSecret).Build()
+
+		storeSecret, err := EnsureStoreSecret(ctx, fakeClient, store)
+		if err != nil {
+			t.Fatalf("EnsureStoreSecret failed: %v", err)
+		}
+		if got := string(storeSecret.Data["sqs-dsn"]); got != "sqs://default/messages?region=eu-central-1" {
+			t.Errorf("unexpected sqs-dsn %q", got)
+		}
+		if _, ok := storeSecret.Data["sqs-access-key-id"]; ok {
+			t.Errorf("expected sqs-access-key-id to be absent")
+		}
+	})
+
+	t.Run("ignored for other adapters", func(t *testing.T) {
+		store := createTestStore()
+		store.Spec.Worker = v1.WorkerSpec{Adapter: v1.WorkerAdapterRedis, SQS: v1.SQSSpec{
+			DSNSecretRef: &v1.SecretRef{Name: "missing", Key: "dsn"},
+		}}
+		existing := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-store-secret", Namespace: "default"},
+			Data:       map[string][]byte{"sqs-dsn": []byte("old")},
+		}
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(store, createDBSecret(), existing).Build()
+
+		storeSecret, err := EnsureStoreSecret(ctx, fakeClient, store)
+		if err != nil {
+			t.Fatalf("EnsureStoreSecret failed: %v", err)
+		}
+		if _, ok := storeSecret.Data["sqs-dsn"]; ok {
+			t.Errorf("expected sqs-dsn to be removed")
+		}
+	})
+}
