@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"strconv"
 	"strings"
 
 	v1 "github.com/shopware/shopware-operator/api/v1"
@@ -22,6 +23,8 @@ const (
 	workerTimeLimitSeconds  int64 = 300
 	FailureTransportName          = "failed"
 	DeadLetterTransportName       = "dead_letter"
+
+	sqsVisibilityTimeoutKeepaliveMargin = 10
 )
 
 func isIgnoredTransport(name string) bool {
@@ -218,6 +221,12 @@ func WorkerDeployment(store v1.Store, consumeQueues []string) *appsv1.Deployment
 	// avoid hoarding connections across many short-lived requests).
 	workerDefaults := []corev1.EnvVar{
 		{Name: "DATABASE_PERSISTENT_CONNECTION", Value: "1"},
+	}
+	if store.Spec.Worker.Adapter == v1.WorkerAdapterSQS && store.Spec.Worker.Keepalive > 0 {
+		workerDefaults = append(workerDefaults, corev1.EnvVar{
+			Name:  "MESSENGER_SQS_VISIBILITY_TIMEOUT",
+			Value: strconv.Itoa(int(store.Spec.Worker.Keepalive) + sqsVisibilityTimeoutKeepaliveMargin),
+		})
 	}
 	envs := util.MergeEnv(util.MergeEnv(store.GetEnv(), workerDefaults), containerSpec.ExtraEnvs)
 

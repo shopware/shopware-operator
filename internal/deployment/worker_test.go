@@ -453,3 +453,56 @@ func TestWorkerDeploymentKeepalive(t *testing.T) {
 		assert.Contains(t, args, "messenger:consume async --time-limit=300 -vv --keepalive=10")
 	})
 }
+
+func TestWorkerDeploymentSQSVisibilityTimeout(t *testing.T) {
+	store := v1.Store{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-store", Namespace: "test"},
+		Spec: v1.StoreSpec{
+			SecretName: "store-secret",
+			Container:  v1.ContainerSpec{Replicas: 1},
+			Worker: v1.WorkerSpec{
+				Adapter: "sqs",
+				SQS:     v1.SQSSpec{DSN: "sqs://elasticmq:9324/messages"},
+			},
+		},
+	}
+
+	visibilityTimeout := func(store v1.Store) (string, bool) {
+		result := deployment.WorkerDeployment(store, []string{"async"})
+		for _, env := range result.Spec.Template.Spec.Containers[len(result.Spec.Template.Spec.Containers)-1].Env {
+			if env.Name == "MESSENGER_SQS_VISIBILITY_TIMEOUT" {
+				return env.Value, true
+			}
+		}
+		return "", false
+	}
+
+	t.Run("not set without keepalive", func(t *testing.T) {
+		_, found := visibilityTimeout(store)
+		assert.False(t, found)
+	})
+
+	t.Run("keepalive plus margin", func(t *testing.T) {
+		keepaliveStore := store
+		keepaliveStore.Spec.Worker.Keepalive = 20
+		value, found := visibilityTimeout(keepaliveStore)
+		assert.True(t, found)
+		assert.Equal(t, "30", value)
+	})
+
+	t.Run("not set for redis", func(t *testing.T) {
+		redisStore := store
+		redisStore.Spec.Worker.Adapter = "redis"
+		redisStore.Spec.Worker.Keepalive = 20
+		_, found := visibilityTimeout(redisStore)
+		assert.False(t, found)
+	})
+
+	t.Run("extra envs override it", func(t *testing.T) {
+		overrideStore := store
+		overrideStore.Spec.Worker.Keepalive = 20
+		overrideStore.Spec.Container.ExtraEnvs = []corev1.EnvVar{{Name: "MESSENGER_SQS_VISIBILITY_TIMEOUT", Value: "600"}}
+		value, _ := visibilityTimeout(overrideStore)
+		assert.Equal(t, "600", value)
+	})
+}
