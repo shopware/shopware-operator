@@ -2,6 +2,7 @@ package v1
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/shopware/shopware-operator/internal/secret/keys"
@@ -17,6 +18,7 @@ const (
 	messengerConsumerNameEnv     = "MESSENGER_CONSUMER_NAME"
 	messengerSQSAccessKeyIDEnv   = "MESSENGER_SQS_ACCESS_KEY_ID"
 	messengerSQSSecretKeyEnv     = "MESSENGER_SQS_SECRET_ACCESS_KEY"
+	messengerSQSVisibilityEnv    = "MESSENGER_SQS_VISIBILITY_TIMEOUT"
 	defaultSQSEndpoint           = "default"
 	defaultSQSQueueName          = "messages"
 	defaultRedisMessengerDSNTmpl = "redis://%s:%d/messages/symfony/$(" + messengerConsumerNameEnv + ")?auto_setup=true&serializer=1&stream_max_entries=0&dbindex=%d"
@@ -88,6 +90,12 @@ type SQSSpec struct {
 	AccessKeyRef *SecretRef `json:"accessKeyRef,omitempty"`
 	// +kubebuilder:description="Secret key holding the secret access key. The value must be URL encoded."
 	SecretAccessKeyRef *SecretRef `json:"secretAccessKeyRef,omitempty"`
+
+	// +kubebuilder:description="Seconds a received message stays invisible to other workers. Must be longer than the slowest message handler, or longer than worker.keepalive when keepalive is enabled."
+	// +kubebuilder:default=30
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=43200
+	VisibilityTimeout int32 `json:"visibilityTimeout,omitempty"`
 }
 
 func refIsSet(ref *SecretRef) bool {
@@ -149,6 +157,23 @@ type SQSQueue struct {
 }
 
 func (q SQSQueue) EnvVars() []corev1.EnvVar {
+	return append(q.transportEnvVars(), q.visibilityTimeoutEnvVars()...)
+}
+
+func (q SQSQueue) visibilityTimeoutEnvVars() []corev1.EnvVar {
+	if q.VisibilityTimeout <= 0 {
+		return []corev1.EnvVar{}
+	}
+
+	return []corev1.EnvVar{
+		{
+			Name:  messengerSQSVisibilityEnv,
+			Value: strconv.Itoa(int(q.VisibilityTimeout)),
+		},
+	}
+}
+
+func (q SQSQueue) transportEnvVars() []corev1.EnvVar {
 	if q.UsesDSNSecret() {
 		return []corev1.EnvVar{
 			{

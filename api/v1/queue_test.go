@@ -120,6 +120,48 @@ func TestWorkerSQS(t *testing.T) {
 	})
 }
 
+func TestWorkerSQSVisibilityTimeout(t *testing.T) {
+	t.Run("not set without a value", func(t *testing.T) {
+		store := &v1.Store{Spec: v1.StoreSpec{Worker: v1.WorkerSpec{
+			Adapter: "sqs",
+			SQS:     v1.SQSSpec{DSN: "sqs://elasticmq:9324/messages"},
+		}}}
+
+		assert.Equal(t, -1, envIndex(store.GetEnv(), "MESSENGER_SQS_VISIBILITY_TIMEOUT"))
+	})
+
+	t.Run("set with a plain DSN", func(t *testing.T) {
+		store := &v1.Store{Spec: v1.StoreSpec{Worker: v1.WorkerSpec{
+			Adapter: "sqs",
+			SQS:     v1.SQSSpec{DSN: "sqs://elasticmq:9324/messages", VisibilityTimeout: 120},
+		}}}
+
+		assert.Equal(t, "120", findEnv(t, store.GetEnv(), "MESSENGER_SQS_VISIBILITY_TIMEOUT").Value)
+	})
+
+	t.Run("set with a DSN from secret", func(t *testing.T) {
+		store := &v1.Store{Spec: v1.StoreSpec{SecretName: "store-secret", Worker: v1.WorkerSpec{
+			Adapter: "sqs",
+			SQS: v1.SQSSpec{
+				DSNSecretRef:      &v1.SecretRef{Name: "queue", Key: "dsn"},
+				VisibilityTimeout: 120,
+			},
+		}}}
+
+		assert.Equal(t, "120", findEnv(t, store.GetEnv(), "MESSENGER_SQS_VISIBILITY_TIMEOUT").Value)
+	})
+
+	t.Run("not set for redis", func(t *testing.T) {
+		store := &v1.Store{Spec: v1.StoreSpec{Worker: v1.WorkerSpec{
+			Adapter:   "redis",
+			RedisSpec: v1.RedisSpec{RedisDSN: "redis://worker:6379/messages"},
+			SQS:       v1.SQSSpec{VisibilityTimeout: 120},
+		}}}
+
+		assert.Equal(t, -1, envIndex(store.GetEnv(), "MESSENGER_SQS_VISIBILITY_TIMEOUT"))
+	})
+}
+
 func TestWorkerSQSIgnoresPartialCredentials(t *testing.T) {
 	store := &v1.Store{Spec: v1.StoreSpec{Worker: v1.WorkerSpec{
 		Adapter: "sqs",
