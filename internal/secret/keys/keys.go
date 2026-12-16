@@ -16,4 +16,8 @@ const (
 	TidewaysAPIKey    = "tideways-api-key"
 	S3AccessKeyID     = "s3-access-key-id"
 	S3SecretAccessKey = "s3-secret-access-key"
+
+	SQSDSN             = "sqs-dsn"
+	SQSAccessKeyID     = "sqs-access-key-id"
+	SQSSecretAccessKey = "sqs-secret-access-key"
 )
