@@ -82,6 +82,17 @@ func TestSnapshotTempSizeFromPrecheck(t *testing.T) {
 	}
 }
 
+func TestSnapshotTempSizeFromPrecheckLimitsConfiguredFallback(t *testing.T) {
+	// A local restore measures nothing, so the configured size is used. It
+	// must not get around the limit that applies to measured sizes.
+	got, err := job.SnapshotTempSizeFromPrecheck(0, resource.MustParse("500Gi"))
+	require.NoError(t, err)
+	assert.Equal(t, "500Gi", got.String())
+
+	_, err = job.SnapshotTempSizeFromPrecheck(0, resource.MustParse("1Ti"))
+	require.ErrorContains(t, err, "configured temp storage of 1Ti exceeds the limit of 500Gi")
+}
+
 func TestConfiguredSnapshotTempSize(t *testing.T) {
 	assert.Equal(t, "100Gi", func() string {
 		q := job.ConfiguredSnapshotTempSize(v1.StoreSnapshotSpec{})

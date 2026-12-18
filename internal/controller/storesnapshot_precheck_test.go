@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -231,6 +232,38 @@ func TestReconcilePrecheckFailsOnMalformedResult(t *testing.T) {
 	assert.False(t, done)
 	assert.Equal(t, shopv1.SnapshotStateFailed, snap.Status.State)
 	assert.Contains(t, snap.Status.Message, "returned no usable result")
+}
+
+func TestReconcilePrecheckFailsWhenConfiguredFallbackExceedsLimit(t *testing.T) {
+	ctx := context.Background()
+	r, cl, store, snap := precheckTestSetup(t)
+	// A local restore archive cannot be measured, so the precheck reports 0
+	// and the configured 1Ti ephemeral volume would be used as is.
+	snap.Spec.Container.Volumes = []corev1.Volume{{
+		Name: "snapshot-storage",
+		VolumeSource: corev1.VolumeSource{Ephemeral: &corev1.EphemeralVolumeSource{
+			VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{
+				Spec: corev1.PersistentVolumeClaimSpec{
+					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+						corev1.ResourceStorage: resource.MustParse("1Ti"),
+					}},
+				},
+			},
+		}},
+	}}
+	snap.Spec.Container.VolumeMounts = []corev1.VolumeMount{{Name: "snapshot-storage", MountPath: "/snapshot-storage"}}
+
+	_, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	finishPrecheck(t, ctx, cl, store, snap, 0)
+
+	done, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	assert.False(t, done)
+	assert.Equal(t, shopv1.SnapshotStateFailed, snap.Status.State)
+	assert.Contains(t, snap.Status.Message, "configured temp storage of 1Ti exceeds the limit of 500Gi")
+	assert.Empty(t, snap.Status.TempSize)
 }
 
 // failPrecheckPod adds a failed precheck pod, optionally marking the Job as

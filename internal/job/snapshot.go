@@ -241,12 +241,18 @@ func ConfiguredSnapshotTempSize(snapshot v1.StoreSnapshotSpec) resource.Quantity
 // temp volume size: rounded up to the next 10Gi and capped at 500Gi. When the
 // precheck had nothing to measure (0 bytes: no S3 in the snapshot, or a local
 // restore archive) it falls back to the configured size, which is the mounted
-// ephemeral volume's request or DEFAULT_TEMP_SIZE.
+// ephemeral volume's request or DEFAULT_TEMP_SIZE. The 500Gi limit applies to
+// that fallback too.
 func SnapshotTempSizeFromPrecheck(requiredBytes int64, configured resource.Quantity) (resource.Quantity, error) {
 	if requiredBytes < 0 {
 		return resource.Quantity{}, fmt.Errorf("invalid precheck result: negative size %d", requiredBytes)
 	}
 	if requiredBytes == 0 {
+		if configured.Cmp(MaxSnapshotTempSize) > 0 {
+			return resource.Quantity{}, fmt.Errorf(
+				"configured temp storage of %s exceeds the limit of %s",
+				configured.String(), MaxSnapshotTempSize.String())
+		}
 		return configured, nil
 	}
 
