@@ -48,7 +48,10 @@ type StoreSnapshotStatus struct {
 	Message                   string        `json:"message,omitempty"`
 	Duration                  metav1.Time   `json:"duration,omitempty"`
 	TerminationMessageFromJob string        `json:"terminationMessageFromJob,omitempty"`
-	StoreConditionsList       `json:",inline"`
+	// TempSize is the temp volume size the storage precheck computed for the
+	// snapshot Job (rounded up to the next 10Gi). Empty until the precheck ran.
+	TempSize            string `json:"tempSize,omitempty"`
+	StoreConditionsList `json:",inline"`
 }
 
 const (
