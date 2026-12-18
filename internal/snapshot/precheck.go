@@ -14,10 +14,10 @@ import (
 )
 
 // BucketSizer reports S3 sizes: the current-object size of a bucket (live keys
-// only) and the size of a single object.
+// only) and the footprint of a ZIP archive stored as a single object.
 type BucketSizer interface {
 	BucketUsage(ctx context.Context, bucket string) (bytes int64, objects int64, err error)
-	ObjectSize(ctx context.Context, bucket, object string) (int64, error)
+	ArchiveUsage(ctx context.Context, bucket, object string) (ArchiveUsage, error)
 }
 
 type minioBucketSizer struct {
@@ -30,12 +30,30 @@ func (m minioBucketSizer) BucketUsage(ctx context.Context, bucket string) (int64
 	}))
 }
 
-func (m minioBucketSizer) ObjectSize(ctx context.Context, bucket, object string) (int64, error) {
+// ArchiveUsage reads the archive's ZIP central directory with ranged GETs,
+// without downloading the file data.
+func (m minioBucketSizer) ArchiveUsage(ctx context.Context, bucket, object string) (ArchiveUsage, error) {
 	info, err := m.client.StatObject(ctx, bucket, object, minio.StatObjectOptions{})
 	if err != nil {
-		return 0, err
+		return ArchiveUsage{}, err
 	}
-	return info.Size, nil
+
+	opts := minio.GetObjectOptions{}
+	// Pin the version we stat'ed, so an overwrite mid-read fails instead of
+	// mixing two archives.
+	if info.ETag != "" {
+		if err := opts.SetMatchETag(info.ETag); err != nil {
+			return ArchiveUsage{}, err
+		}
+	}
+	obj, err := m.client.GetObject(ctx, bucket, object, opts)
+	if err != nil {
+		return ArchiveUsage{}, err
+	}
+	//nolint:errcheck
+	defer obj.Close()
+
+	return zipArchiveUsage(newWindowReaderAt(obj, info.Size, zipReadWindow), info.Size)
 }
 
 // DefaultDBCompressionRatio is the assumed zstd compression ratio of the
@@ -185,7 +203,7 @@ func (s *SnapshotService) RequiredCreateTempBytes(ctx context.Context, cfg *conf
 		return 0, err
 	}
 
-	required := requiredTempBytes(s3Bytes + dbDumpBytes)
+	required := requiredCreateTempBytes(s3Bytes + dbDumpBytes)
 	logging.FromContext(ctx).Infow("Snapshot create temp storage estimate",
 		zap.String("s3Size", formatBytes(s3Bytes)),
 		zap.String("dbDumpSize", formatBytes(dbDumpBytes)),
@@ -218,8 +236,9 @@ func (s *SnapshotService) estimatedDBDumpBytes(ctx context.Context, cfg *config.
 }
 
 // RequiredRestoreTempBytes returns the temp storage a snapshot restore needs:
-// the archive plus its extracted content. It returns 0 when the archive is not
-// an S3 URL, because a local archive cannot be sized before the pod starts.
+// the downloaded archive plus its extracted files, as declared in the ZIP
+// central directory. It returns 0 when the archive is not an S3 URL, because
+// a local archive cannot be sized before the pod starts.
 func (s *SnapshotService) RequiredRestoreTempBytes(ctx context.Context, backupFile string) (int64, error) {
 	bucket, object, err := parseS3URL(backupFile)
 	if err != nil {
@@ -230,16 +249,23 @@ func (s *SnapshotService) RequiredRestoreTempBytes(ctx context.Context, backupFi
 	if err != nil {
 		return 0, fmt.Errorf("archive size precheck: %w", err)
 	}
-	size, err := sizer.ObjectSize(ctx, bucket, object)
+	usage, err := sizer.ArchiveUsage(ctx, bucket, object)
 	if err != nil {
 		return 0, fmt.Errorf("archive size precheck: %s: %w", backupFile, err)
 	}
 
+	required, err := requiredRestoreTempBytes(usage.ArchiveBytes, usage.ExtractedBytes)
+	if err != nil {
+		return 0, fmt.Errorf("archive size precheck: %s: %w", backupFile, err)
+	}
 	logging.FromContext(ctx).Infow("Snapshot archive size from S3",
 		zap.String("backupFile", backupFile),
-		zap.String("archiveSize", formatBytes(size)),
+		zap.String("archiveSize", formatBytes(usage.ArchiveBytes)),
+		zap.String("extractedSize", formatBytes(usage.ExtractedBytes)),
+		zap.Int("files", usage.Files),
+		zap.String("required", formatBytes(required)),
 	)
-	return requiredTempBytes(size), nil
+	return required, nil
 }
 
 // listedS3Bytes sums the current-object size of the store's private and public buckets.
@@ -317,9 +343,18 @@ func sumObjectSizes(objects <-chan minio.ObjectInfo) (int64, int64, error) {
 	return size, count, nil
 }
 
-func requiredTempBytes(s3Bytes int64) int64 {
-	// Peak on --tempdir is extracted objects plus the zip written next to them.
-	return s3Bytes * 2
+func requiredCreateTempBytes(contentBytes int64) int64 {
+	// Peak on --tempdir is the downloaded content plus the zip written next
+	// to it, which is at most as large as the content.
+	return contentBytes * 2
+}
+
+func requiredRestoreTempBytes(archiveBytes, extractedBytes int64) (int64, error) {
+	// Peak on --tempdir is the downloaded zip plus its extracted files.
+	if archiveBytes < 0 || extractedBytes < 0 || archiveBytes > math.MaxInt64-extractedBytes {
+		return 0, fmt.Errorf("invalid archive size %d with extracted size %d", archiveBytes, extractedBytes)
+	}
+	return archiveBytes + extractedBytes, nil
 }
 
 func formatBytes(n int64) string {

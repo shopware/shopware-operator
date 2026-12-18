@@ -88,14 +88,6 @@ func (s *SnapshotService) extractArchiveFromS3(ctx context.Context, cfg *config.
 		zap.String("tempFile", tempFile.Name()),
 	)
 
-	if snapshotCtx.TempSizeBytes > 0 {
-		required := requiredTempBytes(written)
-		if required > snapshotCtx.TempSizeBytes {
-			return fmt.Errorf("%w: estimated %s (archive + extract) exceeds temp size %s",
-				ErrInsufficientTempSpace, formatBytes(required), formatBytes(snapshotCtx.TempSizeBytes))
-		}
-	}
-
 	// Close the temp file so we can open it with zip.OpenReader
 	if err := tempFile.Close(); err != nil {
 		return fmt.Errorf("failed to close temp file: %w", err)
@@ -112,7 +104,41 @@ func (s *SnapshotService) extractArchiveFromS3(ctx context.Context, cfg *config.
 		}
 	}()
 
+	if err := checkRestoreTempSpace(ctx, written, zipReader.File, snapshotCtx.TempSizeBytes); err != nil {
+		return err
+	}
+
 	return s.extractZipFiles(zipReader.File, snapshotCtx.TempArchiveDir)
+}
+
+// checkRestoreTempSpace fails before extraction when the downloaded archive
+// plus its extracted files would not fit into tempSize. A tempSize of 0
+// disables the check.
+func checkRestoreTempSpace(ctx context.Context, archiveBytes int64, files []*zip.File, tempSize int64) error {
+	if tempSize <= 0 {
+		return nil
+	}
+	extracted, count, err := extractedBytes(files)
+	if err != nil {
+		return err
+	}
+	required, err := requiredRestoreTempBytes(archiveBytes, extracted)
+	if err != nil {
+		return err
+	}
+	logging.FromContext(ctx).Infow("Snapshot restore temp storage check",
+		zap.String("archiveSize", formatBytes(archiveBytes)),
+		zap.String("extractedSize", formatBytes(extracted)),
+		zap.Int("files", count),
+		zap.String("required", formatBytes(required)),
+		zap.String("tempSize", formatBytes(tempSize)),
+	)
+	if required > tempSize {
+		return fmt.Errorf("%w: estimated %s (archive %s + extracted %s) exceeds temp size %s",
+			ErrInsufficientTempSpace, formatBytes(required), formatBytes(archiveBytes),
+			formatBytes(extracted), formatBytes(tempSize))
+	}
+	return nil
 }
 
 func (s *SnapshotService) extractZipFiles(files []*zip.File, destDir string) error {

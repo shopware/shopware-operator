@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/minio/minio-go/v7"
@@ -16,8 +17,8 @@ type stubSizer struct {
 		bytes   int64
 		objects int64
 	}
-	objects map[string]int64
-	err     error
+	archives map[string]ArchiveUsage
+	err      error
 }
 
 func (s *stubSizer) BucketUsage(_ context.Context, bucket string) (int64, int64, error) {
@@ -28,15 +29,26 @@ func (s *stubSizer) BucketUsage(_ context.Context, bucket string) (int64, int64,
 	return u.bytes, u.objects, nil
 }
 
-func (s *stubSizer) ObjectSize(_ context.Context, bucket, object string) (int64, error) {
+func (s *stubSizer) ArchiveUsage(_ context.Context, bucket, object string) (ArchiveUsage, error) {
 	if s.err != nil {
-		return 0, s.err
+		return ArchiveUsage{}, s.err
 	}
-	return s.objects[bucket+"/"+object], nil
+	return s.archives[bucket+"/"+object], nil
 }
 
-func TestRequiredTempBytes(t *testing.T) {
-	assert.Equal(t, int64(200), requiredTempBytes(100))
+func TestRequiredCreateTempBytesFormula(t *testing.T) {
+	assert.Equal(t, int64(200), requiredCreateTempBytes(100))
+}
+
+func TestRequiredRestoreTempBytesFormula(t *testing.T) {
+	required, err := requiredRestoreTempBytes(5, 50)
+	require.NoError(t, err)
+	assert.Equal(t, int64(55), required)
+
+	_, err = requiredRestoreTempBytes(math.MaxInt64, 1)
+	require.ErrorContains(t, err, "invalid archive size")
+	_, err = requiredRestoreTempBytes(-1, 1)
+	require.ErrorContains(t, err, "invalid archive size")
 }
 
 func TestFormatBytes(t *testing.T) {
@@ -189,8 +201,8 @@ type cancelOnOtherBucketSizer struct {
 	failErr    error
 }
 
-func (s *cancelOnOtherBucketSizer) ObjectSize(context.Context, string, string) (int64, error) {
-	return 0, nil
+func (s *cancelOnOtherBucketSizer) ArchiveUsage(context.Context, string, string) (ArchiveUsage, error) {
+	return ArchiveUsage{}, nil
 }
 
 func (s *cancelOnOtherBucketSizer) BucketUsage(ctx context.Context, bucket string) (int64, int64, error) {
@@ -332,12 +344,15 @@ func TestRequiredCreateTempBytesInvalidRatio(t *testing.T) {
 
 func TestRequiredRestoreTempBytes(t *testing.T) {
 	svc := NewSnapshotService(&config.SnapshotConfig{}, &stubSizer{
-		objects: map[string]int64{"backups/store/snapshot.zip": 40},
+		archives: map[string]ArchiveUsage{"backups/store/snapshot.zip": {
+			ArchiveBytes: 5 * gi, ExtractedBytes: 50 * gi, Files: 3,
+		}},
 	})
 
+	// A 5Gi archive that expands to 50Gi needs 55Gi, not 2 x 5Gi.
 	required, err := svc.RequiredRestoreTempBytes(context.Background(), "s3://backups/store/snapshot.zip")
 	require.NoError(t, err)
-	assert.Equal(t, int64(80), required)
+	assert.Equal(t, 55*gi, required)
 }
 
 func TestRequiredRestoreTempBytesLocalArchive(t *testing.T) {
