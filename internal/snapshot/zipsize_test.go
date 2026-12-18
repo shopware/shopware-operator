@@ -108,8 +108,10 @@ func TestZipArchiveUsageReadsOnlyTheCentralDirectory(t *testing.T) {
 	data := make([]byte, 4*1024*1024)
 	_, err := rand.NewChaCha8([32]byte{1}).Read(data)
 	require.NoError(t, err)
-	entries := []zipTestEntry{{name: "database/dump.zst", data: data}}
-	for i := range 2000 {
+	const mediaFiles = 2000
+	entries := make([]zipTestEntry, 0, mediaFiles+1)
+	entries = append(entries, zipTestEntry{name: "database/dump.zst", data: data})
+	for i := range mediaFiles {
 		entries = append(entries, zipTestEntry{name: "public/media/file-" + strconv.Itoa(i) + ".jpg", data: []byte("img")})
 	}
 	archive := buildZip(t, entries)
@@ -118,7 +120,7 @@ func TestZipArchiveUsageReadsOnlyTheCentralDirectory(t *testing.T) {
 	var usage ArchiveUsage
 	usage, err = zipArchiveUsage(newWindowReaderAt(counter, int64(len(archive)), zipReadWindow), int64(len(archive)))
 	require.NoError(t, err)
-	assert.Equal(t, 2001, usage.Files)
+	assert.Equal(t, mediaFiles+1, usage.Files)
 
 	// The end record (two tail reads) plus the directory in one window.
 	assert.LessOrEqual(t, counter.calls, 3)
