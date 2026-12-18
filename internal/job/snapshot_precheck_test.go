@@ -2,6 +2,7 @@ package job_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	v1 "github.com/shopware/shopware-operator/api/v1"
@@ -13,7 +14,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const gi = int64(1024 * 1024 * 1024)
@@ -219,10 +222,25 @@ func TestSnapshotPrecheckResult(t *testing.T) {
 	c = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(pod("bad", 0, "not json")).Build()
 	_, err = job.SnapshotPrecheckResult(context.Background(), c, precheck)
 	require.ErrorContains(t, err, "parse precheck result")
+	assert.ErrorIs(t, err, job.ErrInvalidPrecheckResult)
 
 	c = fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
 	_, err = job.SnapshotPrecheckResult(context.Background(), c, precheck)
 	require.ErrorContains(t, err, "no succeeded precheck container")
+	assert.ErrorIs(t, err, job.ErrInvalidPrecheckResult)
+
+	// A failure to list pods is a retrieval error, not an invalid result.
+	listErr := errors.New("the server is currently unable to handle the request")
+	c = fake.NewClientBuilder().WithScheme(scheme.Scheme).
+		WithObjects(pod("succeeded", 0, `{"requiredBytes":1234}`)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return listErr
+			},
+		}).Build()
+	_, err = job.SnapshotPrecheckResult(context.Background(), c, precheck)
+	require.ErrorIs(t, err, listErr)
+	assert.NotErrorIs(t, err, job.ErrInvalidPrecheckResult)
 }
 
 func TestSnapshotPrecheckJobKeepsUnrelatedEphemeralVolumes(t *testing.T) {

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -18,6 +19,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const testGi = int64(1024 * 1024 * 1024)
@@ -133,6 +135,63 @@ func TestReconcilePrecheckFailsAboveLimit(t *testing.T) {
 	assert.Equal(t, shopv1.SnapshotStateFailed, snap.Status.State)
 	assert.Contains(t, snap.Status.Message, "exceeds the limit of 500Gi")
 	assert.Empty(t, snap.Status.TempSize)
+}
+
+func TestReconcilePrecheckRequeuesOnTransientResultError(t *testing.T) {
+	ctx := context.Background()
+	r, cl, store, snap := precheckTestSetup(t)
+
+	_, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	finishPrecheck(t, ctx, cl, store, snap, 10*testGi)
+
+	// The first pod list (job state) succeeds, the second (reading the
+	// result) times out, as a throttled or overloaded API server would.
+	listErr := errors.New("context deadline exceeded")
+	podLists := 0
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				podLists++
+				if podLists == 2 {
+					return listErr
+				}
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+
+	done, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.ErrorIs(t, err, listErr)
+	assert.False(t, done)
+	assert.NotEqual(t, shopv1.SnapshotStateFailed, snap.Status.State)
+	assert.Empty(t, snap.Status.TempSize)
+
+	// The next reconcile reads the result and sizes the volume.
+	done, err = r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	assert.True(t, done)
+	assert.Equal(t, "10Gi", snap.Status.TempSize)
+}
+
+func TestReconcilePrecheckFailsOnMalformedResult(t *testing.T) {
+	ctx := context.Background()
+	r, cl, store, snap := precheckTestSetup(t)
+
+	_, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	finishPrecheck(t, ctx, cl, store, snap, 0)
+
+	var pod corev1.Pod
+	require.NoError(t, cl.Get(ctx, client.ObjectKey{Namespace: cleanupTestNamespace, Name: "snapshot-create-precheck-snap-pod"}, &pod))
+	pod.Status.ContainerStatuses[0].State.Terminated.Message = "not json"
+	require.NoError(t, cl.Status().Update(ctx, &pod))
+
+	done, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	assert.False(t, done)
+	assert.Equal(t, shopv1.SnapshotStateFailed, snap.Status.State)
+	assert.Contains(t, snap.Status.Message, "returned no usable result")
 }
 
 // failPrecheckPod adds a failed precheck pod, optionally marking the Job as

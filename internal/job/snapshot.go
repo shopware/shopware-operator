@@ -3,6 +3,7 @@ package job
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -263,14 +264,22 @@ func SnapshotTempSizeFromPrecheck(requiredBytes int64, configured resource.Quant
 	return *size, nil
 }
 
+// ErrInvalidPrecheckResult marks a precheck Job whose result is missing or
+// malformed. Retrying will not make it usable, so the snapshot should fail.
+// Any other error from SnapshotPrecheckResult (e.g. an API timeout or
+// throttling while listing pods) is transient and should be requeued.
+var ErrInvalidPrecheckResult = errors.New("invalid precheck result")
+
 // SnapshotPrecheckResult reads the precheck result from the termination
-// message of the Job's succeeded snapshot container.
+// message of the Job's succeeded snapshot container. Errors wrapping
+// ErrInvalidPrecheckResult mean the result is unusable; any other error is a
+// failure to retrieve it.
 func SnapshotPrecheckResult(ctx context.Context, c client.Client, j *batchv1.Job) (snapshottool.PrecheckResult, error) {
 	var result snapshottool.PrecheckResult
 
 	selector, err := metav1.LabelSelectorAsSelector(j.Spec.Selector)
 	if err != nil {
-		return result, fmt.Errorf("convert selector: %w", err)
+		return result, fmt.Errorf("%w: convert selector: %w", ErrInvalidPrecheckResult, err)
 	}
 	var pods corev1.PodList
 	if err := c.List(ctx, &pods, &client.ListOptions{
@@ -287,12 +296,13 @@ func SnapshotPrecheckResult(ctx context.Context, c client.Client, j *batchv1.Job
 				continue
 			}
 			if err := json.Unmarshal([]byte(status.State.Terminated.Message), &result); err != nil {
-				return result, fmt.Errorf("parse precheck result %q: %w", status.State.Terminated.Message, err)
+				return result, fmt.Errorf("%w: parse precheck result %q: %w",
+					ErrInvalidPrecheckResult, status.State.Terminated.Message, err)
 			}
 			return result, nil
 		}
 	}
-	return result, fmt.Errorf("no succeeded precheck container found for job %s", j.Name)
+	return result, fmt.Errorf("%w: no succeeded precheck container found for job %s", ErrInvalidPrecheckResult, j.Name)
 }
 
 func findTempVolume(snapshot v1.StoreSnapshotSpec) (corev1.Volume, string, bool) {

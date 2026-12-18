@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 
@@ -348,6 +349,11 @@ func (r *StoreSnapshotBaseReconciler) reconcilePrecheck(
 
 	result, err := job.SnapshotPrecheckResult(ctx, r.Client, precheck)
 	if err != nil {
+		if !errors.Is(err, job.ErrInvalidPrecheckResult) {
+			// Transient API errors (timeouts, throttling) must not mark the
+			// snapshot as terminally failed: requeue and read the result again.
+			return false, fmt.Errorf("get precheck result: %w", err)
+		}
 		return failed(fmt.Sprintf("Snapshot storage precheck returned no usable result: %s", err))
 	}
 
