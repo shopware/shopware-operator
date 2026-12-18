@@ -226,8 +226,9 @@ func TestSnapshotPrecheckResult(t *testing.T) {
 
 	c = fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
 	_, err = job.SnapshotPrecheckResult(context.Background(), c, precheck)
-	require.ErrorContains(t, err, "no succeeded precheck container")
-	assert.ErrorIs(t, err, job.ErrInvalidPrecheckResult)
+	// The Pod cache can lag behind the Job's status: retryable, not invalid.
+	require.ErrorContains(t, err, "no succeeded precheck container found yet")
+	assert.NotErrorIs(t, err, job.ErrInvalidPrecheckResult)
 
 	// A failure to list pods is a retrieval error, not an invalid result.
 	listErr := errors.New("the server is currently unable to handle the request")

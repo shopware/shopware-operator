@@ -264,16 +264,21 @@ func SnapshotTempSizeFromPrecheck(requiredBytes int64, configured resource.Quant
 	return *size, nil
 }
 
-// ErrInvalidPrecheckResult marks a precheck Job whose result is missing or
-// malformed. Retrying will not make it usable, so the snapshot should fail.
-// Any other error from SnapshotPrecheckResult (e.g. an API timeout or
-// throttling while listing pods) is transient and should be requeued.
+// ErrInvalidPrecheckResult marks a precheck result that is present but
+// unusable: the succeeded container's termination message cannot be parsed,
+// or the Job's selector is malformed. Retrying will not change it, so the
+// snapshot should fail.
+//
+// Any other error from SnapshotPrecheckResult is retryable and should be
+// requeued. That includes API timeouts or throttling while listing pods, and
+// a succeeded container that is not visible yet: the cached Job can report
+// success before the Pod cache shows the container's termination status.
 var ErrInvalidPrecheckResult = errors.New("invalid precheck result")
 
 // SnapshotPrecheckResult reads the precheck result from the termination
 // message of the Job's succeeded snapshot container. Errors wrapping
-// ErrInvalidPrecheckResult mean the result is unusable; any other error is a
-// failure to retrieve it.
+// ErrInvalidPrecheckResult mean the result is malformed; any other error,
+// including no succeeded container being visible yet, is retryable.
 func SnapshotPrecheckResult(ctx context.Context, c client.Client, j *batchv1.Job) (snapshottool.PrecheckResult, error) {
 	var result snapshottool.PrecheckResult
 
@@ -302,7 +307,10 @@ func SnapshotPrecheckResult(ctx context.Context, c client.Client, j *batchv1.Job
 			return result, nil
 		}
 	}
-	return result, fmt.Errorf("%w: no succeeded precheck container found for job %s", ErrInvalidPrecheckResult, j.Name)
+	// Not ErrInvalidPrecheckResult: the Pod cache may lag behind the Job's
+	// status. If the pods never appear, the Job's TTL removes it and the
+	// reconciler starts a new precheck.
+	return result, fmt.Errorf("no succeeded precheck container found yet for job %s", j.Name)
 }
 
 func findTempVolume(snapshot v1.StoreSnapshotSpec) (corev1.Volume, string, bool) {

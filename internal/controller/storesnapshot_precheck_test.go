@@ -174,6 +174,45 @@ func TestReconcilePrecheckRequeuesOnTransientResultError(t *testing.T) {
 	assert.Equal(t, "10Gi", snap.Status.TempSize)
 }
 
+func TestReconcilePrecheckRequeuesWhenSucceededPodNotVisibleYet(t *testing.T) {
+	ctx := context.Background()
+	r, cl, store, snap := precheckTestSetup(t)
+
+	_, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	finishPrecheck(t, ctx, cl, store, snap, 10*testGi)
+
+	// The Job reports success, but the result read sees no terminated
+	// container yet, as a lagging Pod cache would.
+	podLists := 0
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if pods, ok := list.(*corev1.PodList); ok {
+				podLists++
+				if podLists == 2 {
+					pods.Items = nil
+				}
+			}
+			return nil
+		},
+	})
+
+	done, err := r.reconcilePrecheck(ctx, store, snap, "create")
+	require.ErrorContains(t, err, "no succeeded precheck container found yet")
+	assert.False(t, done)
+	assert.NotEqual(t, shopv1.SnapshotStateFailed, snap.Status.State)
+	assert.Empty(t, snap.Status.TempSize)
+
+	// Once the Pod cache catches up, the next reconcile sizes the volume.
+	done, err = r.reconcilePrecheck(ctx, store, snap, "create")
+	require.NoError(t, err)
+	assert.True(t, done)
+	assert.Equal(t, "10Gi", snap.Status.TempSize)
+}
+
 func TestReconcilePrecheckFailsOnMalformedResult(t *testing.T) {
 	ctx := context.Background()
 	r, cl, store, snap := precheckTestSetup(t)
