@@ -376,7 +376,7 @@ func TestWorkerDeploymentQueueLabels(t *testing.T) {
 	})
 }
 
-func TestWorkerQueuesSkipFailureTransport(t *testing.T) {
+func TestWorkerQueuesSkipIgnoredTransports(t *testing.T) {
 	store := v1.Store{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-store", Namespace: "test"},
 		Spec:       v1.StoreSpec{SecretName: "store-secret", Container: v1.ContainerSpec{Replicas: 1}},
@@ -385,6 +385,7 @@ func TestWorkerQueuesSkipFailureTransport(t *testing.T) {
 		{Name: "async", Count: 1},
 		{Name: deployment.FailureTransportName, Count: 5},
 		{Name: "low_priority", Count: 0},
+		{Name: deployment.DeadLetterTransportName, Count: 7},
 	}
 
 	assert.Equal(t, []string{"async", "low_priority"}, deployment.WorkerQueues(store))
@@ -396,6 +397,7 @@ func TestWorkerQueuesSkipFailureTransport(t *testing.T) {
 		args := strings.Join(workers[0].Spec.Template.Spec.Containers[len(workers[0].Spec.Template.Spec.Containers)-1].Args, " ")
 		assert.Contains(t, args, "messenger:consume async low_priority --time-limit=300")
 		assert.NotContains(t, args, deployment.FailureTransportName)
+		assert.NotContains(t, args, deployment.DeadLetterTransportName)
 	})
 
 	t.Run("keda creates no deployment or scaled object for failed", func(t *testing.T) {
@@ -407,6 +409,7 @@ func TestWorkerQueuesSkipFailureTransport(t *testing.T) {
 		require.Len(t, workers, 2)
 		for _, w := range workers {
 			assert.NotEqual(t, deployment.FailureTransportName, w.Labels[util.ShopwareKey("worker.queue")])
+			assert.NotEqual(t, deployment.DeadLetterTransportName, w.Labels[util.ShopwareKey("worker.queue")])
 		}
 
 		objects, err := deployment.WorkerScaledObjects(kedaStore, "http://metrics")
@@ -414,13 +417,17 @@ func TestWorkerQueuesSkipFailureTransport(t *testing.T) {
 		require.Len(t, objects, 2)
 		for _, o := range objects {
 			assert.NotEqual(t, deployment.FailureTransportName, o.Labels[util.ShopwareKey("worker.queue")])
+			assert.NotEqual(t, deployment.DeadLetterTransportName, o.Labels[util.ShopwareKey("worker.queue")])
 		}
 	})
 
-	t.Run("only failed transport yields no workers", func(t *testing.T) {
-		onlyFailed := store
-		onlyFailed.Status.QueueState.Transports = []v1.QueueTransportStats{{Name: deployment.FailureTransportName}}
-		workers, err := deployment.WorkerDeployments(onlyFailed)
+	t.Run("only ignored transports yield no workers", func(t *testing.T) {
+		onlyIgnored := store
+		onlyIgnored.Status.QueueState.Transports = []v1.QueueTransportStats{
+			{Name: deployment.FailureTransportName},
+			{Name: deployment.DeadLetterTransportName},
+		}
+		workers, err := deployment.WorkerDeployments(onlyIgnored)
 		require.NoError(t, err)
 		assert.Empty(t, workers)
 	})
@@ -444,5 +451,58 @@ func TestWorkerDeploymentKeepalive(t *testing.T) {
 		result := deployment.WorkerDeployment(keepaliveStore, []string{"async"})
 		args := result.Spec.Template.Spec.Containers[len(result.Spec.Template.Spec.Containers)-1].Args[0]
 		assert.Contains(t, args, "messenger:consume async --time-limit=300 -vv --keepalive=10")
+	})
+}
+
+func TestWorkerDeploymentSQSVisibilityTimeout(t *testing.T) {
+	store := v1.Store{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-store", Namespace: "test"},
+		Spec: v1.StoreSpec{
+			SecretName: "store-secret",
+			Container:  v1.ContainerSpec{Replicas: 1},
+			Worker: v1.WorkerSpec{
+				Adapter: "sqs",
+				SQS:     v1.SQSSpec{DSN: "sqs://elasticmq:9324/messages"},
+			},
+		},
+	}
+
+	visibilityTimeout := func(store v1.Store) (string, bool) {
+		result := deployment.WorkerDeployment(store, []string{"async"})
+		for _, env := range result.Spec.Template.Spec.Containers[len(result.Spec.Template.Spec.Containers)-1].Env {
+			if env.Name == "MESSENGER_SQS_VISIBILITY_TIMEOUT" {
+				return env.Value, true
+			}
+		}
+		return "", false
+	}
+
+	t.Run("not set without keepalive", func(t *testing.T) {
+		_, found := visibilityTimeout(store)
+		assert.False(t, found)
+	})
+
+	t.Run("keepalive plus margin", func(t *testing.T) {
+		keepaliveStore := store
+		keepaliveStore.Spec.Worker.Keepalive = 20
+		value, found := visibilityTimeout(keepaliveStore)
+		assert.True(t, found)
+		assert.Equal(t, "30", value)
+	})
+
+	t.Run("not set for redis", func(t *testing.T) {
+		redisStore := store
+		redisStore.Spec.Worker.Adapter = "redis"
+		redisStore.Spec.Worker.Keepalive = 20
+		_, found := visibilityTimeout(redisStore)
+		assert.False(t, found)
+	})
+
+	t.Run("extra envs override it", func(t *testing.T) {
+		overrideStore := store
+		overrideStore.Spec.Worker.Keepalive = 20
+		overrideStore.Spec.Container.ExtraEnvs = []corev1.EnvVar{{Name: "MESSENGER_SQS_VISIBILITY_TIMEOUT", Value: "600"}}
+		value, _ := visibilityTimeout(overrideStore)
+		assert.Equal(t, "600", value)
 	})
 }
