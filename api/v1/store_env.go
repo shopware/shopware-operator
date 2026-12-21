@@ -559,6 +559,10 @@ func (s *Store) getFastly() []corev1.EnvVar {
 					},
 				},
 			},
+			corev1.EnvVar{
+				Name:  "FASTLY_REVERSE_PROXY_ENABLED",
+				Value: "true",
+			},
 		)
 
 		// Disable snippet sync from deployment-helper
