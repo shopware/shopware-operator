@@ -780,3 +780,53 @@ func TestReferencedSecretsReadFromStoreSecret(t *testing.T) {
 	}
 	assert.Equal(t, expected, found)
 }
+
+func lookupEnv(envs []corev1.EnvVar, name string) (corev1.EnvVar, bool) {
+	for _, env := range envs {
+		if env.Name == name {
+			return env, true
+		}
+	}
+	return corev1.EnvVar{}, false
+}
+
+func TestFastlyReverseProxyEnabledEnv(t *testing.T) {
+	serviceRef := v1.SecretRef{Name: "fastly", Key: "service-id"}
+	tokenRef := v1.SecretRef{Name: "fastly", Key: "token"}
+
+	fastlyStore := func(fastly v1.FastlySpec) *v1.Store {
+		return &v1.Store{Spec: v1.StoreSpec{
+			SecretName:        "store-secret",
+			ShopConfiguration: v1.Configuration{Fastly: fastly},
+		}}
+	}
+
+	t.Run("enabled when service and token are set", func(t *testing.T) {
+		env := fastlyStore(v1.FastlySpec{ServiceRef: serviceRef, TokenRef: tokenRef}).GetEnv()
+
+		enabled, found := lookupEnv(env, "FASTLY_REVERSE_PROXY_ENABLED")
+		require.True(t, found, "FASTLY_REVERSE_PROXY_ENABLED should be set")
+		assert.Equal(t, "true", enabled.Value)
+		_, found = lookupEnv(env, "FASTLY_SERVICE_ID")
+		assert.True(t, found, "FASTLY_SERVICE_ID should be set")
+		_, found = lookupEnv(env, "FASTLY_API_TOKEN")
+		assert.True(t, found, "FASTLY_API_TOKEN should be set")
+	})
+
+	for name, fastly := range map[string]v1.FastlySpec{
+		"neither is set":         {},
+		"only service is set":    {ServiceRef: serviceRef},
+		"only token is set":      {TokenRef: tokenRef},
+		"service ref has no key": {ServiceRef: v1.SecretRef{Name: "fastly"}, TokenRef: tokenRef},
+		"token ref has no name":  {ServiceRef: serviceRef, TokenRef: v1.SecretRef{Key: "token"}},
+	} {
+		t.Run("disabled when "+name, func(t *testing.T) {
+			env := fastlyStore(fastly).GetEnv()
+
+			for _, envName := range []string{"FASTLY_REVERSE_PROXY_ENABLED", "FASTLY_SERVICE_ID", "FASTLY_API_TOKEN"} {
+				_, found := lookupEnv(env, envName)
+				assert.False(t, found, "%s should not be set", envName)
+			}
+		})
+	}
+}
