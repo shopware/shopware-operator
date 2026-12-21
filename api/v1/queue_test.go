@@ -66,25 +66,6 @@ func TestWorkerSQS(t *testing.T) {
 		assert.Equal(t, -1, envIndex(env, "MESSENGER_CONSUMER_NAME"))
 	})
 
-	t.Run("DSN from secret", func(t *testing.T) {
-		store := &v1.Store{Spec: v1.StoreSpec{SecretName: "store-secret", Worker: v1.WorkerSpec{
-			Adapter: "sqs",
-			SQS: v1.SQSSpec{
-				DSNSecretRef:       &v1.SecretRef{Name: "queue", Key: "dsn"},
-				AccessKeyRef:       &v1.SecretRef{Name: "queue", Key: "id"},
-				SecretAccessKeyRef: &v1.SecretRef{Name: "queue", Key: "secret"},
-			},
-		}}}
-
-		env := store.GetEnv()
-		dsn := findEnv(t, env, "MESSENGER_TRANSPORT_DSN")
-		require.NotNil(t, dsn.ValueFrom)
-		require.NotNil(t, dsn.ValueFrom.SecretKeyRef)
-		assert.Equal(t, "store-secret", dsn.ValueFrom.SecretKeyRef.Name)
-		assert.Equal(t, "sqs-dsn", dsn.ValueFrom.SecretKeyRef.Key)
-		assert.Equal(t, -1, envIndex(env, "MESSENGER_SQS_ACCESS_KEY_ID"))
-	})
-
 	t.Run("AWS defaults", func(t *testing.T) {
 		spec := v1.SQSSpec{Region: "eu-central-1"}
 		assert.Equal(t, "sqs://default/messages?region=eu-central-1", spec.DSNValue())
@@ -106,7 +87,7 @@ func TestWorkerSQS(t *testing.T) {
 
 		env := store.GetEnv()
 		assert.Equal(t,
-			"sqs://$(MESSENGER_SQS_ACCESS_KEY_ID):$(MESSENGER_SQS_SECRET_ACCESS_KEY)@sqs.example.org:9324/123456789012/shop?region=eu01&sslmode=disable&auto_setup=false",
+			"sqs://sqs.example.org:9324/123456789012/shop?region=eu01&sslmode=disable&auto_setup=false",
 			findEnv(t, env, "MESSENGER_TRANSPORT_DSN").Value,
 		)
 		accessKey := findEnv(t, env, "MESSENGER_SQS_ACCESS_KEY_ID").ValueFrom.SecretKeyRef
@@ -115,8 +96,6 @@ func TestWorkerSQS(t *testing.T) {
 		secretKey := findEnv(t, env, "MESSENGER_SQS_SECRET_ACCESS_KEY").ValueFrom.SecretKeyRef
 		assert.Equal(t, "store-secret", secretKey.Name)
 		assert.Equal(t, "sqs-secret-access-key", secretKey.Key)
-		assert.Less(t, envIndex(env, "MESSENGER_SQS_ACCESS_KEY_ID"), envIndex(env, "MESSENGER_TRANSPORT_DSN"))
-		assert.Less(t, envIndex(env, "MESSENGER_SQS_SECRET_ACCESS_KEY"), envIndex(env, "MESSENGER_TRANSPORT_DSN"))
 	})
 }
 
@@ -139,7 +118,6 @@ func TestWorkerRedisIgnoresSQSFields(t *testing.T) {
 		Adapter:   "redis",
 		RedisSpec: v1.RedisSpec{RedisDSN: "redis://worker:6379/messages"},
 		SQS: v1.SQSSpec{
-			DSNSecretRef:       &v1.SecretRef{Name: "queue", Key: "dsn"},
 			AccessKeyRef:       &v1.SecretRef{Name: "queue", Key: "id"},
 			SecretAccessKeyRef: &v1.SecretRef{Name: "queue", Key: "secret"},
 		},

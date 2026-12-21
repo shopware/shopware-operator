@@ -39,7 +39,6 @@ type referencedValues struct {
 	TidewaysAPIKey     []byte
 	S3AccessKeyID      []byte
 	S3SecretAccessKey  []byte
-	SQSDSN             []byte
 	SQSAccessKeyID     []byte
 	SQSSecretAccessKey []byte
 }
@@ -108,9 +107,6 @@ func readReferencedValues(ctx context.Context, r client.Client, store *v1.Store)
 
 	if spec.Worker.Adapter == v1.WorkerAdapterSQS {
 		sqs := spec.Worker.SQS
-		if sqs.UsesDSNSecret() {
-			refs = append(refs, referencedSecret{ref: *sqs.DSNSecretRef, label: "SQS DSN", target: &values.SQSDSN})
-		}
 		if sqs.UsesCredentials() {
 			refs = append(refs,
 				referencedSecret{ref: *sqs.AccessKeyRef, label: "SQS access key", target: &values.SQSAccessKeyID},
@@ -210,7 +206,6 @@ func generateStoreSecret(store *v1.Store, secret *corev1.Secret, dbSpec *util.Da
 	setOrDelete(secret.Data, keys.TidewaysAPIKey, values.TidewaysAPIKey)
 	setOrDelete(secret.Data, keys.S3AccessKeyID, values.S3AccessKeyID)
 	setOrDelete(secret.Data, keys.S3SecretAccessKey, values.S3SecretAccessKey)
-	setOrDelete(secret.Data, keys.SQSDSN, values.SQSDSN)
 	setOrDelete(secret.Data, keys.SQSAccessKeyID, values.SQSAccessKeyID)
 	setOrDelete(secret.Data, keys.SQSSecretAccessKey, values.SQSSecretAccessKey)
 

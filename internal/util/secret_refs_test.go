@@ -38,7 +38,6 @@ func TestGetSecretRefs(t *testing.T) {
 			},
 			Worker: v1.WorkerSpec{
 				SQS: v1.SQSSpec{
-					DSNSecretRef:       &v1.SecretRef{Name: "sqs", Key: "dsn"},
 					AccessKeyRef:       &v1.SecretRef{Name: "sqs", Key: "access"},
 					SecretAccessKeyRef: &v1.SecretRef{Name: "sqs", Key: "secret"},
 				},
@@ -57,7 +56,6 @@ func TestGetSecretRefs(t *testing.T) {
 		{Name: "tideways", Key: "api-key"},
 		{Name: "s3", Key: "access"},
 		{Name: "s3", Key: "secret"},
-		{Name: "sqs", Key: "dsn"},
 		{Name: "sqs", Key: "access"},
 		{Name: "sqs", Key: "secret"},
 	}, util.GetSecretRefs(store))

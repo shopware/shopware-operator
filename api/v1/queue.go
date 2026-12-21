@@ -68,12 +68,10 @@ func (r RedisQueue) EnvVars() []corev1.EnvVar {
 	}
 }
 
-// +kubebuilder:validation:XValidation:rule="(has(self.dsn) && size(self.dsn) > 0) || has(self.dsnSecretRef) || (has(self.accessKeyRef) == has(self.secretAccessKeyRef))",message="accessKeyRef and secretAccessKeyRef must both be set when not using dsn or dsnSecretRef"
+// +kubebuilder:validation:XValidation:rule="(has(self.dsn) && size(self.dsn) > 0) || (has(self.accessKeyRef) == has(self.secretAccessKeyRef))",message="accessKeyRef and secretAccessKeyRef must both be set when not using dsn"
 type SQSSpec struct {
 	// +kubebuilder:description="Full symfony messenger SQS DSN. Takes precedence over all other fields."
 	DSN string `json:"dsn,omitempty"`
-	// +kubebuilder:description="Secret key holding the full symfony messenger SQS DSN. Takes precedence over all fields except dsn."
-	DSNSecretRef *SecretRef `json:"dsnSecretRef,omitempty"`
 
 	// +kubebuilder:description="SQS endpoint as host[:port]. Leave empty to use the AWS endpoint of the region. Set it for any SQS compatible service."
 	Endpoint string `json:"endpoint,omitempty"`
@@ -84,9 +82,9 @@ type SQSSpec struct {
 	// +kubebuilder:example=sslmode=disable&auto_setup=false
 	Options string `json:"options,omitempty"`
 
-	// +kubebuilder:description="Secret key holding the access key id. The value must be URL encoded."
+	// +kubebuilder:description="Secret key holding the access key id."
 	AccessKeyRef *SecretRef `json:"accessKeyRef,omitempty"`
-	// +kubebuilder:description="Secret key holding the secret access key. The value must be URL encoded."
+	// +kubebuilder:description="Secret key holding the secret access key."
 	SecretAccessKeyRef *SecretRef `json:"secretAccessKeyRef,omitempty"`
 }
 
@@ -94,12 +92,8 @@ func refIsSet(ref *SecretRef) bool {
 	return ref != nil && ref.IsSet()
 }
 
-func (s SQSSpec) UsesDSNSecret() bool {
-	return s.DSN == "" && refIsSet(s.DSNSecretRef)
-}
-
 func (s SQSSpec) UsesCredentials() bool {
-	return s.DSN == "" && !s.UsesDSNSecret() && refIsSet(s.AccessKeyRef) && refIsSet(s.SecretAccessKeyRef)
+	return s.DSN == "" && refIsSet(s.AccessKeyRef) && refIsSet(s.SecretAccessKeyRef)
 }
 
 func (s SQSSpec) DSNValue() string {
@@ -122,11 +116,6 @@ func (s SQSSpec) DSNValue() string {
 		path = "/" + s.Account + path
 	}
 
-	userInfo := ""
-	if s.UsesCredentials() {
-		userInfo = fmt.Sprintf("$(%s):$(%s)@", messengerSQSAccessKeyIDEnv, messengerSQSSecretKeyEnv)
-	}
-
 	query := make([]string, 0, 2)
 	if s.Region != "" {
 		query = append(query, "region="+s.Region)
@@ -135,7 +124,7 @@ func (s SQSSpec) DSNValue() string {
 		query = append(query, options)
 	}
 
-	dsn := "sqs://" + userInfo + endpoint + path
+	dsn := "sqs://" + endpoint + path
 	if len(query) > 0 {
 		dsn += "?" + strings.Join(query, "&")
 	}
@@ -149,15 +138,6 @@ type SQSQueue struct {
 }
 
 func (q SQSQueue) EnvVars() []corev1.EnvVar {
-	if q.UsesDSNSecret() {
-		return []corev1.EnvVar{
-			{
-				Name:      messengerTransportDSNEnv,
-				ValueFrom: q.storeSecretSource(keys.SQSDSN),
-			},
-		}
-	}
-
 	envVars := make([]corev1.EnvVar, 0, 3)
 	if q.UsesCredentials() {
 		envVars = append(envVars,
