@@ -39,6 +39,8 @@ type referencedValues struct {
 	TidewaysAPIKey     []byte
 	S3AccessKeyID      []byte
 	S3SecretAccessKey  []byte
+	SQSAccessKeyID     []byte
+	SQSSecretAccessKey []byte
 }
 
 type referencedSecret struct {
@@ -101,6 +103,16 @@ func readReferencedValues(ctx context.Context, r client.Client, store *v1.Store)
 			referencedSecret{ref: spec.ShopConfiguration.Fastly.TokenRef, label: "Fastly", target: &values.FastlyToken},
 			referencedSecret{ref: spec.ShopConfiguration.Fastly.ServiceRef, label: "Fastly", target: &values.FastlyServiceID},
 		)
+	}
+
+	if spec.Worker.Adapter == v1.WorkerAdapterSQS {
+		sqs := spec.Worker.SQS
+		if sqs.UsesCredentials() {
+			refs = append(refs,
+				referencedSecret{ref: *sqs.AccessKeyRef, label: "SQS access key", target: &values.SQSAccessKeyID},
+				referencedSecret{ref: *sqs.SecretAccessKeyRef, label: "SQS secret access key", target: &values.SQSSecretAccessKey},
+			)
+		}
 	}
 
 	for _, ref := range refs {
@@ -194,6 +206,8 @@ func generateStoreSecret(store *v1.Store, secret *corev1.Secret, dbSpec *util.Da
 	setOrDelete(secret.Data, keys.TidewaysAPIKey, values.TidewaysAPIKey)
 	setOrDelete(secret.Data, keys.S3AccessKeyID, values.S3AccessKeyID)
 	setOrDelete(secret.Data, keys.S3SecretAccessKey, values.S3SecretAccessKey)
+	setOrDelete(secret.Data, keys.SQSAccessKeyID, values.SQSAccessKeyID)
+	setOrDelete(secret.Data, keys.SQSSecretAccessKey, values.SQSSecretAccessKey)
 
 	return nil
 }

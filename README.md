@@ -74,6 +74,55 @@ The local controller runs without the validating webhook because cert-manager on
 > [!IMPORTANT]
 > Ensure that you are using the correct Kubernetes context before running the command.
 
+## Worker queues
+
+The `spec.worker.adapter` field selects the Symfony Messenger transport for the `async` queue. The operator writes the
+connection to `MESSENGER_TRANSPORT_DSN`.
+
+| Adapter   | Configuration                     | Notes                                                                                 |
+| --------- | --------------------------------- | ------------------------------------------------------------------------------------- |
+| `builtin` | none                              | Uses the transport configured in the Shopware image.                                  |
+| `redis`   | `redisDsn` or `redisHost`/`redisPort`/`redisDatabase` | Each worker pod consumes with its own consumer name (`MESSENGER_CONSUMER_NAME`).       |
+| `sqs`     | `worker.sqs`                      | Works with AWS SQS and any SQS-compatible service through `worker.sqs.endpoint`.      |
+
+When `redisHost` is used, the generated DSN already contains the consumer name
+(`redis://<host>:<port>/messages/symfony/$(MESSENGER_CONSUMER_NAME)?...`). If you set `redisDsn` yourself, add the consumer
+name as the third path segment (`/<stream>/<group>/<consumer>`) or as the `consumer` query parameter.
+
+### Before enabling SQS
+
+The SQS transport rejects every option it does not know. The `shopware/k8s-meta` recipe sets a Redis-only option on the
+`async` transport:
+
+```yaml
+framework:
+    messenger:
+        transports:
+            async:
+                dsn: "%env(MESSENGER_TRANSPORT_DSN)%"
+                options:
+                    consumer: '%env(MESSENGER_CONSUMER_NAME)%'
+```
+
+With this configuration, every SQS publish or consume fails with `Unknown option found: [consumer]`. Remove the `options`
+block from the `async` transport in your application before you switch the adapter to `sqs`:
+
+```yaml
+framework:
+    messenger:
+        transports:
+            async:
+                dsn: "%env(MESSENGER_TRANSPORT_DSN)%"
+```
+
+Redis stores keep a per-pod consumer name after this change, because the operator puts it into the Redis DSN.
+
+The application also needs the SQS transport package:
+
+```sh
+composer require symfony/amazon-sqs-messenger
+```
+
 ## Limitations and Issues
 
 #### Sidecars
