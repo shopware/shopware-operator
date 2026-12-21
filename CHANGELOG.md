@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.15.0](https://github.com/shopware/shopware-operator/compare/1.14.0...v1.15.0) (2026-12-21)
+
+
+### Features
+
+* add sqs ([ed55e52](https://github.com/shopware/shopware-operator/commit/ed55e52fd0e489738f484a0247a3923a52291593))
+
+
+### Bug Fixes
+
+* remove DSNSecretRef ([6bd5390](https://github.com/shopware/shopware-operator/commit/6bd539066608e550a464fe349e3814f0b217fd56))
+
 ## [1.14.0](https://github.com/shopware/shopware-operator/compare/1.13.0...v1.14.0) (2026-12-15)
 
 
